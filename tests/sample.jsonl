@@ -1,0 +1,6 @@
+{"type":"session","version":3,"id":"sample","cwd":"/example","timestamp":"1970-01-01T00:00:00.000Z"}
+{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"Keep 17 seeds."},"timestamp":"1970-01-01T00:00:01.000Z"}
+{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":[{"type":"text","text":"hypothesis [transfer]: weak predictor may not generalize"}]},"timestamp":"1970-01-01T00:00:02.000Z"}
+{"type":"message","id":"c","parentId":"b","message":{"role":"toolResult","content":"transfer contrast measured -0.04 in the strong setting","toolName":"example"},"timestamp":"1970-01-01T00:00:03.000Z"}
+{"type":"compaction","id":"d","parentId":"c","firstKeptEntryId":"b","summary":"Test transfer.","timestamp":"1970-01-01T00:00:04.000Z"}
+{"type":"message","id":"e","parentId":"d","message":{"role":"assistant","content":[{"type":"text","text":"task [transfer]: compare the strong control at equal compute"}],"stopReason":"stop","usage":{"input":50,"cacheRead":100,"cacheWrite":30}},"timestamp":"1970-01-01T00:00:05.000Z"}

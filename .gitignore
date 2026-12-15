@@ -1,0 +1,7 @@
+tests/fixtures/*.jsonl
+*.db*
+*.sqlite*
+node_modules/
+dist/
+*.tgz
+.pmk*/

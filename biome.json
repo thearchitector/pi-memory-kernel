@@ -1,0 +1,1 @@
+{"files":{"includes":["**/*.ts","!!tests/fixtures"]},"formatter":{"lineWidth":110,"indentStyle":"space"},"linter":{"rules":{"recommended":true,"style":{"noNonNullAssertion":"off"},"suspicious":{"noExplicitAny":"off"}}}}

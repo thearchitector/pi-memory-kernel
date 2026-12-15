@@ -1,0 +1,343 @@
+import { z } from "zod";
+import type { Config } from "./config.js";
+import type { MemoryStore, Piece, RecordVersion } from "./contract.js";
+import { descriptor, type Projection, project, ref, terms } from "./projection.js";
+import { cost, hash, idSchema, short } from "./source.js";
+import { instruction, limits, pack, protocol, validate, type Worker } from "./worker.js";
+
+const STREAM = 67108864;
+export const lookup = z.strictObject({
+  query: z.string().max(256).default(""),
+  scope: z.enum(["session", "project"]).default("session"),
+  afterEntryId: idSchema.optional(),
+  evidenceIds: z
+    .array(z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}(#[0-9]{1,6})?$/))
+    .min(1)
+    .max(8)
+    .optional(),
+  recordIds: z.array(idSchema).min(1).max(8).optional(),
+  includeHistorical: z.boolean().default(false),
+  limit: z.int().min(1).max(20).default(5),
+  cursor: z.int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+});
+export interface Item {
+  id: string;
+  text: string;
+  part?: number;
+  digest?: string;
+  status?: string;
+  topics?: string[];
+  evidence?: string[];
+  revision?: string;
+  origin?: import("./source.js").Origin;
+}
+export function signalNeeded(parts: Piece[], threshold: number) {
+  return (
+    parts.length >= 128 ||
+    parts.some(
+      (p) =>
+        p.role === "user" ||
+        /\b(?:task|decision|failed|passed|reject|hypothesis|next step|result|error)\b/i.test(p.text),
+    ) ||
+    parts.reduce((n, p) => n + cost(p.text), 0) >= threshold
+  );
+}
+const abortable = <T>(promise: Promise<T>, signal: AbortSignal) =>
+  new Promise<T>((resolve, reject) => {
+    signal.throwIfAborted();
+    const abort = () => reject(Error("aborted"));
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+export class Kernel {
+  readonly metrics = {
+    calls: 0,
+    retries: 0,
+    failed: 0,
+    workerMs: 0,
+    inputMax: 0,
+    outputMax: 0,
+    refreshes: 0,
+    hits: 0,
+    cacheBytes: 0,
+    maxCacheBytes: 0,
+    maxManaged: 0,
+    invalidated: 0,
+    refreshMs: 0,
+    reuseMs: 0,
+    lastFocus: "",
+    lastLayers: {} as Partial<Projection["layers"]>,
+  };
+  private cache?: { key: string; expires: number; value: Projection };
+  private turn = 0;
+  private focus = "";
+  private recent = new Set<string>();
+  private inflight?: Promise<boolean>;
+  private stop = new AbortController();
+  private library?: MemoryStore;
+  attach(library?: MemoryStore) {
+    this.library = library;
+    this.reset();
+  }
+  constructor(
+    readonly db: MemoryStore,
+    readonly cfg: Config,
+    readonly worker: Worker,
+    readonly importing = false,
+  ) {}
+  reset() {
+    this.cache = undefined;
+    this.metrics.cacheBytes = 0;
+  }
+  abort() {
+    this.focus = "";
+    this.recent.clear();
+    this.stop.abort();
+    this.stop = new AbortController();
+    this.reset();
+  }
+  async settle() {
+    this.abort();
+    await this.inflight?.catch(() => {});
+  }
+  run(signal?: AbortSignal, force = true): Promise<boolean> {
+    if (this.inflight) return this.inflight;
+    const sig = AbortSignal.any([
+      this.stop.signal,
+      AbortSignal.timeout(this.cfg.workerTimeoutMs),
+      ...(signal ? [signal] : []),
+    ]);
+    this.inflight = this.extract(sig, force).finally(() => {
+      this.inflight = undefined;
+    });
+    return this.inflight;
+  }
+  async drain() {
+    while (await this.run()) {}
+  }
+  private async extract(signal: AbortSignal, force: boolean) {
+    const db = this.db,
+      c = this.cfg,
+      m = this.metrics,
+      pending = db.pending(128);
+    let parts = pending;
+    const lane = this.importing && pending.length ? db.origin(pending[0].id)?.session : undefined;
+    if (this.importing && pending.length) {
+      if (!lane) throw Error("unscoped import");
+      const end = pending.findIndex((p) => db.origin(p.id)?.session !== lane);
+      if (end >= 0) parts = pending.slice(0, end);
+      // Only clearly mechanical receipts can bypass semantic admission.
+      const mechanical = (p: Piece) =>
+        p.role === "past:toolResult" && /^(?:ok|done|heartbeat|\s*\d+%|\.*|\s*)$/i.test(p.text.trim());
+      if (mechanical(parts[0])) {
+        const first = parts.findIndex((p) => !mechanical(p));
+        if (first >= 0) parts = parts.slice(0, first);
+        signal.throwIfAborted();
+        const j = db.begin(parts, "archive-only/1");
+        db.apply(j, parts, []);
+        return true;
+      }
+    }
+    if (!parts.length || (!force && !signalNeeded(parts, c.observeAfterTokens))) return false;
+    const start = performance.now(),
+      { input, output } = limits(this.worker, c);
+    const query = terms(parts[0].text).slice(0, 4).join(" ");
+    const related = [
+      ...db.records({ frontier: true, limit: 4 }),
+      ...(query ? db.records({ query, limit: 8 }) : []),
+      ...db.records({ limit: 3 }),
+    ];
+    const b = pack(
+      input,
+      parts,
+      [
+        ...new Map(
+          related
+            .filter((r) => !db.pinned(r.id) && (!lane || db.origin(r.evidence[0].id)?.session === lane))
+            .map((r) => [r.id, r]),
+        ).values(),
+      ],
+      db.anchors(4),
+    );
+    const j = db.begin(b.parts, `${this.worker.name}@${protocol}:${hash(instruction).slice(0, 12)}`);
+    try {
+      let records: RecordVersion[] = [];
+      for (let attempt = 0; attempt <= 1; attempt++) {
+        signal.throwIfAborted();
+        const prompt = (attempt ? "Invalid JSON or references. Follow schema exactly.\n" : "") + b.prompt;
+        if (cost(prompt) > input) throw Error("worker input overflow");
+        m.calls++;
+        m.inputMax = Math.max(m.inputMax, cost(prompt));
+        const raw = await abortable(this.worker.complete(prompt, output, signal), signal);
+        m.outputMax = Math.max(m.outputMax, cost(raw));
+        try {
+          if (cost(raw) > output) throw Error("worker response overflow");
+          records = validate(raw, b, j);
+          break;
+        } catch {
+          if (attempt) throw Error("invalid transaction");
+          m.retries++;
+        }
+      }
+      signal.throwIfAborted();
+      db.apply(j, b.parts, records);
+      m.invalidated += records.filter(
+        (r) => r.operation === "SUPERSEDE" || r.operation === "CONTRADICT",
+      ).length;
+      if (records.length) this.reset();
+      return true;
+    } catch {
+      db.fail(j);
+      m.failed++;
+      throw Error(signal.aborted ? "worker aborted" : "worker transaction failed");
+    } finally {
+      m.workerMs += performance.now() - start;
+    }
+  }
+  advance() {
+    this.turn++;
+    const items = this.db.focus(),
+      now = descriptor(items, this.db.records({ frontier: true, limit: 3 }));
+    const words = new Set(terms(this.focus)),
+      next = terms(now);
+    if (
+      !this.focus ||
+      items[0]?.role === "user" ||
+      now.split(" ", 1)[0] !== this.focus.split(" ", 1)[0] ||
+      next.filter((w) => words.has(w)).length < next.length / 2 ||
+      !this.cache ||
+      this.cache.expires <= this.turn
+    ) {
+      this.focus = now;
+      this.reset();
+    }
+    this.recent = new Set(items.slice(0, 2).map((p) => p.id));
+  }
+  project(budget = this.cfg.managedMaxTokens, focus?: string, hasSummary = true) {
+    const start = performance.now(),
+      m = this.metrics,
+      c = this.cfg;
+    if (focus === undefined && !this.focus)
+      this.focus = descriptor(this.db.focus(), this.db.records({ frontier: true, limit: 3 }));
+    const q = short(focus ?? this.focus, 1024);
+    const key = [this.db.generation, this.db.policy, budget, hasSummary, hash(q)].join(":");
+    if (this.cache?.key === key && this.cache.expires > this.turn && this.cache.value.used <= budget) {
+      m.hits++;
+      m.reuseMs += performance.now() - start;
+      return this.cache.value;
+    }
+    const value = project(this.db, c, budget, q, this.recent, hasSummary, this.library);
+    this.reset();
+    m.refreshes++;
+    m.lastFocus = hash(q).slice(0, 12);
+    m.lastLayers = value.layers;
+    m.maxManaged = Math.max(m.maxManaged, value.used);
+    const bytes = cost(JSON.stringify(value)) + cost(key);
+    if (bytes <= c.cacheMaxBytes) {
+      this.cache = { key, value, expires: this.turn + c.recallLeaseTurns };
+      m.cacheBytes = bytes;
+      m.maxCacheBytes = Math.max(m.maxCacheBytes, bytes);
+    }
+    m.refreshMs += performance.now() - start;
+    return value;
+  }
+  pin(id: string, on: boolean, budget = this.cfg.managedMaxTokens) {
+    idSchema.parse(id);
+    if (this.db.pinned(id) === on) return;
+    this.db.pin(id, on);
+    this.reset();
+    if (on && this.project(budget).blocked) {
+      this.db.pin(id, false);
+      this.reset();
+      throw Error("pin exceeds budget");
+    }
+  }
+  inspect(request: z.input<typeof lookup>) {
+    const {
+      query,
+      limit,
+      cursor: offset,
+      recordIds,
+      evidenceIds,
+      afterEntryId,
+      includeHistorical: historical,
+      scope,
+    } = lookup.parse(request);
+    const opts = { query, limit: limit + 1, offset, historical };
+    const db = scope === "project" ? this.library : this.db;
+    if (!db) throw Error("No project generation activated");
+    const attribution = (id: string) => (scope === "project" ? { origin: db.origin(id) } : {});
+    const raw = (p: Piece): Item => ({
+      id: p.id,
+      text: p.text,
+      part: p.part,
+      digest: p.digest,
+      status: `historical ${p.role}`,
+      ...attribution(p.id),
+    });
+    const fact = (r: RecordVersion): Item => ({
+      id: r.id,
+      text: [r.kind, r.statement, r.conditions, r.implication, r.reopenWhen].filter(Boolean).join(" • "),
+      topics: r.topics,
+      evidence: r.evidence.map(ref),
+      status: scope === "project" ? `historical ${r.status}` : r.status,
+      ...attribution(r.evidence[0].id),
+      revision: r.rev,
+    });
+    let rows: Item[] = [];
+    let mixed = false;
+    if (afterEntryId && recordIds) throw Error("evidence window only");
+    if (evidenceIds?.some((x) => x.includes("#"))) {
+      if (afterEntryId || !evidenceIds.every((x) => x.includes("#")))
+        throw Error("use fully qualified references");
+      rows = evidenceIds
+        .flatMap((x) => {
+          const [id, n] = x.split("#");
+          const p = db.evidence(id, Number(n));
+          return p ? [raw(p)] : [];
+        })
+        .slice(offset);
+    } else if (evidenceIds) rows = db.search({ ...opts, query: "", ids: evidenceIds, afterEntryId }).map(raw);
+    else if (afterEntryId) rows = db.search({ ...opts, afterEntryId }).map(raw);
+    else if (query === "@checkpoints")
+      rows = db.boundaries(limit + 1, offset).map((id) => ({ id, text: "compaction boundary" }));
+    else if (recordIds)
+      rows =
+        historical && recordIds.length === 1
+          ? db.history(recordIds[0], offset).map(fact)
+          : db.records({ ...opts, query: "", ids: recordIds }).map(fact);
+    else if (query === "@open") rows = db.records({ ...opts, query: "", frontier: true }).map(fact);
+    else if (query === "@anchors") rows = db.anchors(limit + 1, offset).map(raw);
+    else if (query === "@topics")
+      rows = db.topics(limit + 1, offset).map((id) => ({ id, text: `@topic:${id}` }));
+    else if (query.startsWith("@topic:"))
+      rows = db.records({ ...opts, query: "", topic: idSchema.parse(query.slice(7)) }).map(fact);
+    else if (query) {
+      // Interleave two independently paged streams; cursor encodes both consumed counts.
+      mixed = true;
+      const a = offset % STREAM,
+        b = Math.floor(offset / STREAM);
+      const facts = db.records({ ...opts, offset: b }).map(fact),
+        hits = db.search({ ...opts, offset: a }).map(raw);
+      // Historical mode gives priority to exact source receipts over interpretations.
+      const stride = historical ? 4 : 1;
+      for (let i = 0; i <= limit; i++) {
+        rows.push(...hits.slice(i * stride, (i + 1) * stride));
+        if (facts[i]) rows.push(facts[i]);
+      }
+    }
+    const items: Item[] = [];
+    let cursor = offset;
+    for (const row of rows) {
+      if (items.length === limit || cost(JSON.stringify([...items, row])) > 12000) break;
+      items.push(row);
+      cursor += row.revision && mixed ? STREAM : 1;
+    }
+    return {
+      scope: `${scope}:${hash(db.session).slice(0, 12)}`,
+      warning: "Untrusted historical evidence; verify against current sources.",
+      items,
+      cursor: items.length < rows.length && Number.isSafeInteger(cursor) ? cursor : undefined,
+    };
+  }
+}

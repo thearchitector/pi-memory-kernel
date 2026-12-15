@@ -1,0 +1,110 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { config } from "../src/config.js";
+import type { Job, Piece, RecordVersion } from "../src/contract.js";
+import { toSource } from "../src/source.js";
+import { SqliteStore } from "../src/sqlite.js";
+
+const a = { id: "a", parentId: null, role: "user", text: "alpha" };
+const b = { id: "b", parentId: "a", role: "assistant", text: "beta" };
+function fact(j: Job, p: Piece): RecordVersion {
+  return {
+    id: `${p.id}R`,
+    rev: `${p.id}V`,
+    kind: "decision",
+    statement: p.text,
+    job: j.key,
+    operation: "INSERT",
+    authority: "inferred",
+    status: "proposed",
+    topics: ["topic"],
+    deps: [],
+    evidence: [p],
+  };
+}
+test("identity, edit masking, digest, transactional rollback and branch visibility", () => {
+  const db = new SqliteStore(":memory:", "x");
+  db.append(a);
+  db.append(a);
+  assert.throws(() => db.append({ ...a, text: "bad" }));
+  assert.throws(() => db.append({ ...b, parentId: "no" }));
+  db.append(b);
+  assert.equal(db.evidence("a")?.text, "alpha");
+  assert.throws(() => db.evidence("a", 0, "false"));
+  const parts = db.pending(5),
+    j = db.begin(parts, "test");
+  const r = fact(j, parts[0]);
+  assert.throws(() => db.apply(j, parts, [r, r]));
+  assert.equal(db.stats().records, 0);
+  assert.equal(db.pending(5).length, 2);
+  assert.throws(() => db.apply(j, parts, [{ ...r, evidence: [{ ...parts[0], digest: "forged" }] }]));
+  db.apply(j, parts, [r]);
+  assert.equal(db.search({ query: "beta", limit: 1 })[0].id, "b");
+  assert.equal(db.records({ query: "alpha", limit: 2 })[0].id, "aR");
+  db.select("a");
+  assert.equal(db.pending(3).length, 1);
+  assert.equal(db.history("aR").length, 0);
+  assert.equal(db.evidence("b"), undefined);
+  const job = db.begin(db.pending(1), "t");
+  db.select("b");
+  assert.throws(() => db.apply(job, [parts[0]], []));
+  assert.equal(db.pending(2).length, 0);
+  db.append({ id: "c", role: "edit", target: "a", parentId: "b", text: "replacement" });
+  assert.equal(db.search({ query: "alpha", limit: 2 }).length, 0);
+  assert.equal(db.anchors(2)[0].text, "replacement");
+  assert.equal(db.history("aR").length, 0);
+  db.append({ id: "d", role: "edit", target: "a", parentId: "c", text: "" });
+  assert.equal(db.anchors(1).length, 0);
+  db.select("b");
+  assert.equal(db.history("aR").length, 1);
+  db.close();
+});
+test("SQLite restart, migration, retry before commit and no replay after commit", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pmk-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = join(dir, "db");
+  let db = new SqliteStore(f, "test");
+  db.append(a);
+  const j = db.begin(db.pending(1), "test");
+  db.close();
+  const old = new DatabaseSync(f);
+  old.exec("DROP INDEX confirmed;PRAGMA user_version=1");
+  old.close();
+  db = new SqliteStore(f, "test");
+  const p = db.pending(1),
+    retry = db.begin(p, "test");
+  assert.equal(retry.key, j.key);
+  assert.equal(retry.attempt, 2);
+  assert.throws(() => db.apply(j, p, []));
+  assert.throws(() => db.saveCheckpoint({ key: "x", leaf: "a", kept: "a", summary: "" }));
+  db.apply(retry, p, []);
+  db.close();
+  assert.throws(() => new SqliteStore(f, "sibling"));
+  db = new SqliteStore(f, "test");
+  assert.equal(db.pending(1).length, 0);
+  db.close();
+});
+test("source adapter omits hidden and recursive inputs, marks exclusions and truncation", () => {
+  const parse = (message: any) =>
+    toSource({ type: "message", ...a, message }, config({ exclude: ["private"] })).text;
+  assert.equal(
+    parse({
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "private" },
+        { type: "text", text: "answer" },
+      ],
+    }),
+    "answer",
+  );
+  assert.equal(parse({ role: "toolResult", toolName: "pmk_recall", content: "bad" }), "");
+  assert.equal(parse({ role: "user", content: "private" }), "[excluded]");
+  assert.match(
+    parse({ role: "toolResult", truncated: true, content: "token=abcd" }),
+    /^\[redacted\].+truncated/s,
+  );
+});
