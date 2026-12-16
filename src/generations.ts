@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { hash } from "./source.js";
 import { ensureSchema, SqliteStore } from "./sqlite.js";
+import type { FailureCode } from "./worker.js";
 
 export type Progress = {
   phase:
@@ -23,6 +24,7 @@ export type Progress = {
   inputDigest?: string;
   projectionMax?: number;
   workerMax?: number;
+  failure?: FailureCode;
 };
 export type Snapshot = {
   history?: string;

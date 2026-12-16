@@ -45,7 +45,7 @@ Accounting uses UTF-8 bytes and envelope reserves, not exact model token counts.
 
 ## Storage and inspection
 
-Under Pi’s agent directory, `pmk/permissions` holds local grant digests. The `pmk/memory` subtree partitions session databases and project catalogs by indexing policy, canonical project and exclusions. Ephemeral sessions use in-memory live stores; approvals and confirmed imports persist. Keep the agent directory separate from the project. Treat databases, journals, previous generations and backups as sensitive. Stop Pi before any maintenance. Recovery normally rechecks receipts and ancestry automatically; for damaged storage, back up privately and move the affected directory aside.
+Under Pi’s agent directory, the `pmk/memory` subtree partitions session databases and project catalogs by indexing policy, canonical project and exclusions. Ephemeral sessions use in-memory live stores; confirmed imports persist. Keep the agent directory separate from the project. Treat databases, journals, previous generations and backups as sensitive. Stop Pi before any maintenance. Recovery normally rechecks receipts and ancestry automatically; for damaged storage, back up privately and move the affected directory aside.
 
 See [artifact registration and tool receipts](artifacts.md), [worker health](resilience.md), and [import caching and retention](import-maintenance.md). To run the focused regressions: `pnpm exec tsx --test tests/{artifacts,resilience,import}.test.ts`.
 

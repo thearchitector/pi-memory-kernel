@@ -3,11 +3,16 @@ import { z } from "zod";
 const int = (d: number, max = 1000000, min = 1) => z.int().min(min).max(max).default(d);
 // Only this schema is read from pmk.json. Engineering controls stay internal.
 export const preferences = z.strictObject({
-  workerModel: z
-    .string()
-    .max(256)
-    .regex(/^[\w.-]+\/[^\s/][^\s]*$/)
-    .optional(),
+  worker: z
+    .strictObject({
+      model: z
+        .string()
+        .max(256)
+        .regex(/^[\w.-]+\/[^\s/][^\s]*$/)
+        .optional(),
+      reasoning: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).default("off"),
+    })
+    .prefault({}),
   exclude: z.array(z.string().min(1).max(128)).max(64).default([]),
 });
 const settings = z

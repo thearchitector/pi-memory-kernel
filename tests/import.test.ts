@@ -20,6 +20,7 @@ import { bootstrap, type ImportOptions, type Plan } from "../src/import.js";
 import { Kernel } from "../src/kernel.js";
 import { hash } from "../src/source.js";
 import { SqliteStore } from "../src/sqlite.js";
+import { instruction } from "../src/worker.js";
 
 const timestamp = "2026-03-01T00:00:00Z";
 function msg(id: string, parentId: string | null, content: string, role = "assistant") {
@@ -369,6 +370,41 @@ test("changed imports replay exact proposals, rebuilding record IDs but never gu
   current.close();
 });
 
+test("reduced import batches stay atomic; invalid attempts never poison the cache or promote", async (t) => {
+  const { options, cwd, catalog } = await fixture(t);
+  const file = join(cwd, "report");
+  writeFileSync(file, "x".repeat(5300));
+  const sizes: number[] = [];
+  options.paths = ["report"];
+  let broken = false;
+  options.worker = {
+    ...fake,
+    async complete(...args) {
+      const [p] = args;
+      const n = JSON.parse(p.slice(p.indexOf(instruction) + instruction.length)).events.length;
+      sizes.push(n);
+      if (broken || n > 2) return "secret bad answer";
+      return fake.complete(...args);
+    },
+  };
+  const good = await bootstrap(options);
+  assert.deepEqual(sizes, [4, 4, 2, 2]);
+  assert.equal(catalog.progress?.calls, 4);
+  const view = catalog.open(options.audience)!;
+  assert.equal(view.stats().coverage, 4);
+  assert.equal(view.stats().lag, 0);
+  view.close();
+  broken = true;
+  writeFileSync(file, "y".repeat(5300));
+  await assert.rejects(bootstrap(options), /rejected \(json\)/);
+  assert.equal(catalog.progress?.failure, "json");
+  assert.equal(catalog.active, good.key);
+  assert.doesNotMatch(JSON.stringify(catalog.progress), /secret/);
+  broken = false;
+  assert.ok((await bootstrap(options)).changed);
+  assert.equal(catalog.progress?.failure, undefined);
+});
+
 test("only successful attempts enter the private cache; repair prompts, policy and provider are distinct", async (t) => {
   const { log, options, catalog, dir } = await fixture(t);
   log("alpha", [msg("a", null, "ordinaryPromptOnly")]);
@@ -396,6 +432,10 @@ test("only successful attempts enter the private cache; repair prompts, policy a
   assert.equal(attempts, 4); // first attempt still invalid; only the repair hits
   assert.equal(catalog.progress?.reused, 1);
   options.worker = { ...fake, name: "other/model" };
+  await bootstrap(options);
+  assert.equal(catalog.progress?.reused, 0);
+  assert.equal(catalog.progress?.calls, 2);
+  options.config = config({ worker: { reasoning: "medium" } });
   await bootstrap(options);
   assert.equal(catalog.progress?.reused, 0);
   assert.equal(catalog.progress?.calls, 2);

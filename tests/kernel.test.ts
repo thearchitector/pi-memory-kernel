@@ -10,7 +10,7 @@ import { Kernel } from "../src/kernel.js";
 import { headroom, RECALL_WRAP, SUMMARY_WRAP } from "../src/projection.js";
 import { cost } from "../src/source.js";
 import { SqliteStore } from "../src/sqlite.js";
-import type { Worker } from "../src/worker.js";
+import { instruction, type Worker } from "../src/worker.js";
 
 function setup(t: TestContext, worker: Worker = fake, opts = {}) {
   const db = new SqliteStore(":memory:", "s");
@@ -38,7 +38,7 @@ test("reject malformed settings, unsupported providers, budget and concurrency v
     { mode: "automatic" },
     { managedMaxTokens: 10 },
     { workerConcurrency: 2 },
-    { workerModel: "m" },
+    { worker: { model: "m" } },
     { workerTimeoutMs: 5 },
     { tokenSafetyMarginRatio: -1 },
     { path: "/tmp" },
@@ -79,6 +79,62 @@ test("adversarial worker schema, citations, scope and atomicity; bounded retries
     assert.match(k.project().summary, /must keep 42/);
   }
 });
+test("rejected four-piece job shrinks to a validated prefix, then drains the quiet tail", async (t) => {
+  const sizes: number[] = [];
+  const { k, db, add } = setup(t, {
+    ...fake,
+    async complete(prompt) {
+      const batch = JSON.parse(prompt.slice(prompt.indexOf(instruction) + instruction.length));
+      sizes.push(batch.events.length);
+      assert.doesNotMatch(prompt, /secretWrongTopic/);
+      if (sizes.length === 2) assert.match(prompt, /ASCII topic/);
+      if (batch.events.length > 2) return json(decision, { ...decision, topics: ["secretWrongTopic/"] });
+      return json({ ...decision, cite: [1] });
+    },
+  });
+  add("task: begin", "user");
+  add("visible outcome", "toolResult");
+  const last = add("x".repeat(2972));
+  assert.ok(await k.run(undefined, false));
+  assert.deepEqual(sizes, [4, 4, 2]);
+  assert.equal(db.stats().coverage, 2);
+  assert.equal(db.stats().records, 1);
+  assert.equal(db.stats().failures, 0);
+  assert.equal(k.metrics.lastRejection, "topics");
+  assert.equal(k.metrics.reductions, 1);
+  assert.ok(await k.run(undefined, false));
+  assert.deepEqual(sizes, [4, 4, 2, 2]);
+  assert.equal(db.stats().coverage, 4);
+  assert.equal(db.stats().lag, 0);
+  assert.equal(db.records({ limit: 1 })[0].evidence[0].id, last);
+  assert.equal(db.records({ limit: 1 })[0].evidence[0].part, 1);
+  add("quiet");
+  assert.equal(await k.run(undefined, false), false);
+});
+
+test("persistent rejection never skips the prefix, fabricates receipts, or exposes response data", async (t) => {
+  const { k, db, add } = setup(t, {
+    ...fake,
+    async complete() {
+      return json({ ...decision, statement: "never echo this", cite: [127] });
+    },
+  });
+  add("task: first");
+  add("another");
+  add("and another");
+  await assert.rejects(k.run(), /output rejected \(citation\)/);
+  assert.equal(k.metrics.calls, 3);
+  assert.equal(k.metrics.retries, 1);
+  assert.equal(k.metrics.failed, 1);
+  assert.doesNotMatch(JSON.stringify(k.metrics), /never echo this/);
+  assert.equal(db.stats().coverage, 0);
+  assert.equal(db.stats().lag, 3);
+  assert.equal(db.stats().records, 0);
+  await assert.rejects(k.run(undefined, true, false), /citation/);
+  assert.equal(k.metrics.calls, 4);
+  assert.equal(db.pending(1)[0].text, "task: first");
+});
+
 test("timeouts, rate limit backoff ceiling and cancellation release concurrency gate", async (t) => {
   const { k, db, add } = setup(
     t,
@@ -130,6 +186,108 @@ test("async sibling race cannot activate abandoned worker outcomes", async (t) =
   );
   assert.equal(db.stats().records, 0);
 });
+test("a near-full task can advance without recharging prior prose or losing distinct conditions", async (t) => {
+  const conditions = "x".repeat(470);
+  let reply = json(
+    { ...decision, kind: "task", statement: "a".repeat(108), conditions },
+    {
+      ...decision,
+      kind: "obligation",
+      statement: "b".repeat(271),
+      conditions: "y".repeat(149),
+      implication: "i".repeat(128),
+    },
+  );
+  const { k, db, add } = setup(t, {
+    ...fake,
+    async complete() {
+      return reply;
+    },
+  });
+  add("initial task and obligation", "user");
+  await k.drain();
+  const [obligation, task] = db.records({ limit: 2 });
+  reply = json(
+    {
+      op: "FRONTIER_UPDATE",
+      id: task.id,
+      prior: task.rev,
+      statement: "c".repeat(180),
+      conditions: "not tested",
+      cite: [0],
+    },
+    { op: "UPDATE", id: obligation.id, prior: obligation.rev, statement: "d".repeat(340), cite: [0] },
+  );
+  add("result with new scope", "toolResult");
+  await k.drain();
+  const updated = db.history(task.id)[0];
+  assert.equal(updated.conditions, `${conditions}; not tested`);
+  assert.equal(db.history(obligation.id)[0].implication, obligation.implication);
+  assert.equal(k.metrics.retries, 0);
+  assert.equal(k.metrics.reductions, 0);
+  const merge = async (delta: string) => {
+    reply = json({
+      op: "MERGE",
+      id: task.id,
+      prior: db.history(task.id)[0].rev,
+      statement: "new scope",
+      conditions: delta,
+      cite: [0],
+    });
+    add("new evidence", "toolResult");
+    await k.drain();
+  };
+  await merge("not tested");
+  await merge("tested");
+  await merge(`${conditions}; not tested; tested; final`);
+  const latest = db.history(task.id)[0];
+  assert.equal(latest.conditions, `${conditions}; not tested; tested; final`);
+  assert.equal(db.history(task.id).at(-1)?.conditions, conditions);
+  reply = json({ op: "RESOLVE", id: task.id, prior: latest.rev, cite: [0] });
+  add("closed by user", "user");
+  await k.drain();
+  assert.equal(db.history(task.id)[0].status, "resolved");
+  assert.equal(db.stats().lag, 0);
+});
+
+test("per-operation UTF-8 prose and fully merged record remain independently bounded", async (t) => {
+  let reply = json({ ...decision, statement: "界".repeat(200), conditions: "a" });
+  const { k, db, add } = setup(t, {
+    ...fake,
+    async complete() {
+      return reply;
+    },
+  });
+  add("task: bounded updates", "user");
+  await assert.rejects(k.run(), /rejected \(prose\)/);
+  assert.equal(db.stats().coverage, 0);
+  reply = json({ ...decision, statement: "界".repeat(200) });
+  await k.drain();
+  const first = db.records({ limit: 1 })[0];
+  for (let n = 0; n < 12; n++) {
+    const prev = db.history(first.id)[0];
+    reply = json({
+      op: "MERGE",
+      id: first.id,
+      prior: prev.rev,
+      statement: "x",
+      conditions: `${n}:${"a".repeat(490)}`,
+      cite: [0],
+    });
+    add(`new condition ${n}`, "toolResult");
+    try {
+      await k.run();
+    } catch (error) {
+      assert.match(String(error), /rejected \(record\)/);
+      assert.equal(db.history(first.id)[0].rev, prev.rev);
+      assert.equal(db.stats().lag, 1);
+      return;
+    }
+    assert.ok(cost(JSON.stringify(db.history(first.id)[0])) <= 5000);
+  }
+  assert.fail("expected the materialized record cap to reject the merge");
+});
+
 test("research: merge conditional evidence, competing hypotheses, links and sibling-local supersession", async (t) => {
   let response = json(
     {

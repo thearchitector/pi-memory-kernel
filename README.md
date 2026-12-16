@@ -4,6 +4,8 @@ Pi Memory Kernel (PMK) helps [Pi](https://pi.dev/) remember decisions, evidence,
 
 ## 1. Quick start
 
+**PMK starts automatically wherever Pi loads it, including headless sessions.** It stores searchable, unencrypted copies of visible session history and tool data locally. The memory worker receives excerpts and interpretations; the main model receives recalled content, including artifact references. These extra calls can cost money or use subscription quota. Redaction can miss secrets.
+
 Use Pi 1.10.0, Node.js 24.13 or later with SQLite/FTS5, and pnpm 12. From the root of a local copy of this repository:
 
 ```sh
@@ -21,16 +23,14 @@ pi
 
 To try PMK without installing it, skip `pi install` and launch `pi -e /absolute/path/to/pi-memory-kernel` instead. Disable other compaction extensions first. Pi cannot reliably detect every competing extension.
 
-**Review the first-use prompt.** It names the project directory, the memory worker, and the main model. Approval lets PMK store unencrypted, searchable copies of visible session history and tool data locally. It also permits additional inference calls that may cost money or use subscription quota. The worker receives excerpts and interpretations; the main model receives recalled content, including artifact references. Redaction can miss secrets.
+**No configuration or special prompts are required.** Start working normally.
 
-Approve to start working normally. **No configuration or special prompts are required.** If you decline, or start a headless session without matching approval, native Pi continues without PMK indexing, inference, recall, or compaction.
-
-| To…                                                                | Use                                               |
-| ------------------------------------------------------------------ | ------------------------------------------------- |
-| Check authorization, coverage, usage, failures, or import progress | `/pmk:status`                                     |
-| Import past Pi sessions for this project                           | `/pmk:import`                                     |
-| Import specific documents or directories                           | `/pmk:import docs README.md`                      |
-| Import a curated list of files                                     | `/pmk:import --manifest .research/pmk-import.txt` |
+| To…                                                           | Use                                               |
+| ------------------------------------------------------------- | ------------------------------------------------- |
+| Check activity, coverage, usage, failures, or import progress | `/pmk:status`                                     |
+| Import past Pi sessions for this project                      | `/pmk:import`                                     |
+| Import specific documents or directories                      | `/pmk:import docs README.md`                      |
+| Import a curated list of files                                | `/pmk:import --manifest .research/pmk-import.txt` |
 
 Import is optional. Run it while Pi is idle and review the separate confirmation before proceeding.
 
@@ -58,7 +58,7 @@ flowchart TD
 
 ### How memory gets written
 
-1. **Capture evidence.** After authorization, PMK indexes finalized visible messages, tool calls, and results in local SQLite. Each excerpt has a session entry ID, part number, and content digest. References point to normalized text after exclusions and redaction. PMK does not index hidden reasoning or feed its own summaries back in as evidence.
+1. **Capture evidence.** PMK indexes finalized visible messages, tool calls, and results in local SQLite. Each excerpt has a session entry ID, part number, and content digest. References point to normalized text after exclusions and redaction. PMK does not index hidden reasoning or feed its own summaries back in as evidence.
 2. **Interpret new evidence.** A background worker receives a bounded batch of events, relevant existing records, and user references. It has no tools. It can propose a new finding, link related decisions, revise a hypothesis, close a task, or leave routine output in the archive without creating a new claim.
 3. **Validate and commit.** PMK checks citations, branch visibility, expected revisions, and size limits. It commits accepted changes and the processing checkpoint together. A failed batch stays pending for retry. These checks establish where a claim came from, not whether the worker interpreted it correctly.
 
@@ -94,7 +94,7 @@ Before a model request, PMK uses recent messages, tool activity, and open tasks 
 | Current knowledge         | Selected decisions, findings, conditions, and rationale                 |           6,000 |
 | Temporary recall          | Relevant historical excerpts and records, replaced rather than appended |           8,000 |
 
-The first three layers form PMK’s compaction summary. All four share a **20,000-unit ceiling**. PMK counts UTF-8 bytes plus formatting reserves, not exact provider tokens. It lowers the available budget to account for the model window, system prompt, tools, recent messages, and response space. This bounds PMK’s automatic contribution, not the entire request or the archive.
+The first three layers form PMK’s compaction summary. All four share a **20,000-unit ceiling**. PMK counts its own text in UTF-8 bytes plus formatting reserves, not exact provider tokens. It estimates native context separately using Pi’s usage accounting and the visible messages, not the size of serialized session logs. It reserves room for the response. Before PMK owns a summary, only recall uses the managed budget. This bounds PMK’s automatic contribution, not the entire request or the archive.
 
 When repeated user messages would overflow the protected layer, PMK can represent consecutive identical short messages once, with a count. All originals remain available through `@anchors`. Distinct requirements are never merged by guesswork.
 
@@ -106,7 +106,7 @@ When the selection omits a detail, Pi can use the read-only `pmk_recall` tool to
 
 PMK confirms a checkpoint only after it matches the summary and boundary Pi actually saved. On restart, it reconciles the active branch with committed work and resumes pending batches. Between compactions, it can refresh its own summary for a request without rewriting the session log.
 
-**Stored does not mean understood.** `/pmk:status` reports evidence coverage separately from pending interpretation. A worker failure allows one automatic retry after a minute. After a second failure, PMK waits at least 15 minutes and for new activity before probing again. [Recovery and fallback rules](docs/resilience.md) keep ordinary Pi available without an endless paid retry loop.
+**Stored does not mean understood.** `/pmk:status` reports evidence coverage separately from pending interpretation. A rejected proposal gets targeted feedback. If it still fails, PMK can try a smaller batch without skipping evidence. A failed extraction gets one retry after a minute. After a second failure, PMK waits at least 15 minutes and for new activity before probing again. Imports share this cooldown. Check `workerHealth.lastFailure`, `metrics.lastRejection` and `contextIssue` to distinguish worker errors from insufficient context space. [Recovery and fallback rules](docs/resilience.md) keep ordinary Pi available without an endless paid retry loop.
 
 ### Optional project import
 
@@ -166,23 +166,29 @@ These are design references, not dependencies or evidence of PMK’s performance
 
 ## 3. Configuration
 
-PMK uses your current Pi model for memory extraction by default. To change that or exclude sensitive content, create `pmk.json` in Pi’s agent directory, normally `~/.pi/agent/pmk.json`. These are the only supported keys, and both are optional:
+Configure the memory worker independently of the main agent in Pi’s agent directory, normally `~/.pi/agent/pmk.json`. The file and all fields are optional:
 
 ```json
 {
-    "workerModel": "provider/model-id",
+    "worker": {
+        "model": "provider/model-id",
+        "reasoning": "medium"
+    },
     "exclude": ["DO_NOT_INDEX", "internal-only/"]
 }
 ```
 
-| Key           | Default          | Behavior                                                                                                                                                                            |
-| ------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `workerModel` | Current Pi model | Replace the example with a model ID from Pi’s registry. This changes the memory worker, not your main model.                                                                        |
-| `exclude`     | `[]`             | If a source contains a listed case-sensitive substring, PMK replaces the whole source with an exclusion marker. This does not erase existing copies or change what Pi itself sends. |
+| Key                | Default          | Behavior                                                                                                                                                                            |
+| ------------------ | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `worker.model`     | Current Pi model | Replace the example with a `provider/model-id` from Pi’s registry.                                                                                                                  |
+| `worker.reasoning` | `off`            | Requested reasoning level for live extraction and imports: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.                                                            |
+| `exclude`          | `[]`             | If a source contains a listed case-sensitive substring, PMK replaces the whole source with an exclusion marker. This does not erase existing copies or change what Pi itself sends. |
 
-Restart Pi after editing. Approval applies to the exact canonical directory, not its parent or children. Reusing a directory path reuses its project identity. Changes to model destinations or exclusions require matching approval.
+To keep the current model but request low reasoning effort, use `{"worker":{"reasoning":"low"}}`. This does not change the main agent’s thinking level. Pi and the provider determine which levels the model supports. Higher levels can increase latency and cost.
 
-To stop using PMK, remove it through Pi or omit `-e`. To revoke all approvals, stop Pi and remove `pmk/permissions` under its agent directory. Removing the entire `pmk` directory also deletes PMK’s indexes and imported snapshots, but not Pi’s logs or saved summaries.
+Restart Pi after editing. `/pmk:status` shows the resolved `workerModel` and requested `workerReasoning`. Memory is partitioned by the exact canonical project directory and exclusions. Reusing a directory path reuses its project identity. Switching models can send recalled content to a different provider. Unless you set `worker.model`, the worker follows the current Pi model.
+
+To stop using PMK, remove it through Pi or omit `-e`. To delete PMK’s indexes and imported snapshots, stop Pi and remove `pmk` under its agent directory. This does not delete Pi’s logs or saved summaries.
 
 ## 4. Development
 

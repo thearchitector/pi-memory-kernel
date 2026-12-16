@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import {
   type AssistantMessage,
+  createAssistantMessageEventStream,
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
@@ -15,13 +16,13 @@ import {
   createAgentSessionRuntime,
   createAgentSessionServices,
   type ExtensionFactory,
-  type ExtensionUIContext,
   ModelRuntime,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
 import { fake } from "../bench/fake.js";
+import { instruction } from "../src/worker.js";
 
 export function readBatch(...paths: string[]) {
   return fauxAssistantMessage(
@@ -37,7 +38,6 @@ export async function fixture(
     extensionPath?: string;
     keep?: number;
     auto?: boolean;
-    authorize?: boolean;
     registryWorker?: boolean;
   } = {},
 ) {
@@ -68,10 +68,13 @@ export async function fixture(
   const worker = fauxProvider({
     provider: "probe",
     api: "probe-api",
-    models: [{ id: "extract", contextWindow: 64000, maxTokens: 4096 }],
+    models: [{ id: "extract", reasoning: true, contextWindow: 64000, maxTokens: 4096 }],
   });
   if (options.registryWorker)
-    writeFileSync(join(agentDir, "pmk.json"), JSON.stringify({ workerModel: "probe/extract" }));
+    writeFileSync(
+      join(agentDir, "pmk.json"),
+      JSON.stringify({ worker: { model: "probe/extract", reasoning: "medium" } }),
+    );
   const errors: string[] = [];
   const runtime = await createAgentSessionRuntime(
     async ({ sessionManager, sessionStartEvent }) => {
@@ -85,14 +88,19 @@ export async function fixture(
       // Main-agent streaming uses the queued faux responses. Only worker
       // completions use this deterministic, tool-free test double.
       if (options.registryWorker) modelRuntime.registerNativeProvider(worker.provider);
-      else
-        modelRuntime.complete = async (_model, context) => {
-          const prompt = context.messages[0].content;
-          assert.equal(typeof prompt, "string");
-          return fauxAssistantMessage(
-            await fake.complete(String(prompt), 4000, new AbortController().signal),
-          );
+      else {
+        const stream = modelRuntime.streamSimple.bind(modelRuntime);
+        modelRuntime.streamSimple = (model, context, options) => {
+          const prompt = context.messages[0]?.content;
+          if (context.tools || typeof prompt !== "string" || !prompt.includes(instruction))
+            return stream(model, context, options);
+          const response = createAssistantMessageEventStream();
+          void fake
+            .complete(prompt, options?.maxTokens ?? 4000, options?.signal ?? new AbortController().signal)
+            .then((text) => response.end(fauxAssistantMessage(text)));
+          return response;
         };
+      }
       const services = await createAgentSessionServices({
         cwd,
         agentDir,
@@ -138,16 +146,6 @@ export async function fixture(
   });
   const bind = () =>
     runtime.session.bindExtensions({
-      ...(options.authorize
-        ? {
-            mode: "tui" as const,
-            uiContext: {
-              confirm: async () => true,
-              notify: () => {},
-              setStatus: () => {},
-            } as unknown as ExtensionUIContext,
-          }
-        : {}),
       onError: (e) => errors.push(e.error),
     });
   await bind();

@@ -1,5 +1,6 @@
 import type { ArtifactHit, ArtifactSearch } from "./artifacts.js";
 import type { Origin, Source } from "./source.js";
+import type { FailureCode } from "./worker.js";
 export type Piece = { id: string; part: number; pos: number; text: string; digest: string; role: string };
 export type Hit = Piece & { rank?: number };
 export type Ref = Pick<Piece, "id" | "part" | "digest">;
@@ -80,7 +81,7 @@ export interface MemoryStore {
   pin(id: string, on: boolean): void;
   begin(parts: Piece[], model: string): Job;
   apply(job: Job, parts: Piece[], changes: RecordVersion[]): void;
-  fail(job: Job): void;
+  fail(job: Job, code: FailureCode): void;
   saveCheckpoint(cp: Checkpoint): void;
   checkpoint(): Checkpoint | undefined;
   cancel(key: string): void;

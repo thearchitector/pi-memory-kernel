@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, statSync } from "node:fs";
 import { join } from "node:path";
+import timers from "node:timers/promises";
 import type {
   ExtensionContext as Context,
   ContextWithSystemEvent,
@@ -11,6 +12,7 @@ import type {
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type Access, workerModel } from "./access.js";
 import type { Config } from "./config.js";
+import { contextEstimate, keptEstimate } from "./context.js";
 import { type ImportSelection, identify } from "./discovery.js";
 import { Generations, type Progress, privateDirectory } from "./generations.js";
 import { bootstrap } from "./import.js";
@@ -18,12 +20,13 @@ import { Kernel, mechanical } from "./kernel.js";
 import { headroom, RECALL_WRAP, SUMMARY_WRAP } from "./projection.js";
 import { cost, hash, toSource } from "./source.js";
 import { SqliteStore } from "./sqlite.js";
-import type { Worker } from "./worker.js";
+import { type FailureCode, type Worker, WorkerFailure } from "./worker.js";
 
 const marker = "pmk:recall:v1";
 const retryDelay = 60_000;
 const probeDelay = 15 * 60_000;
-const size = (v: unknown) => cost(JSON.stringify(v));
+const noRoom = "insufficient context headroom";
+const anchorsBlocked = "protected user references unavailable or too large; review @anchors";
 const owner = (leaf: string | null, kept: string, summary: string) =>
   hash(JSON.stringify(["pmk/1", leaf, kept, summary]));
 export function validBoundary(entries: SessionEntry[], kept: string) {
@@ -63,20 +66,27 @@ function resolveWorker(ctx: Context, c: Config, totals: ReturnType<typeof usage>
     maxOutput: model.maxTokens,
     async complete(prompt, maxTokens, signal) {
       signal.throwIfAborted();
-      if (!access.valid(ctx)) throw Error("permission changed");
-      const response = await ctx.modelRegistry.complete(
-        model,
-        { messages: [{ role: "user", content: prompt, timestamp: Date.now() }] },
-        {
-          maxTokens: Math.min(maxTokens, model.maxTokens),
-          signal,
-          maxRetries: 0,
-          cacheRetention: "none",
-          sessionId: randomUUID(),
-        },
-      );
+      if (!access.valid(ctx)) throw Error("scope changed");
+      // Pi's simple stream maps reasoning to each provider's native options.
+      // Some adapters add a thinking budget up to the model ceiling, so bound both.
+      const ceiling = Math.min(maxTokens, model.maxTokens);
+      const response = await ctx.modelRegistry
+        .streamSimple(
+          { ...model, maxTokens: ceiling },
+          { messages: [{ role: "user", content: prompt, timestamp: Date.now() }] },
+          {
+            maxTokens: ceiling,
+            reasoning: c.worker.reasoning === "off" ? undefined : c.worker.reasoning,
+            signal,
+            maxRetries: 0,
+            cacheRetention: "none",
+            sessionId: randomUUID(),
+          },
+        )
+        .result();
       report(totals, response.usage);
-      if (response.stopReason !== "stop") throw Error("worker incomplete");
+      if (response.stopReason !== "stop")
+        throw new WorkerFailure(response.stopReason === "length" ? "truncated" : "provider");
       return response.content
         .filter((b) => b.type === "text")
         .map((b) => b.text)
@@ -102,6 +112,8 @@ export class Runtime {
   private recovering = false;
   private candidate?: string;
   private workerFailures = 0;
+  private lastFailure: FailureCode | null = null;
+  private contextIssue = "";
   private retryAt = 0;
   private probing = false;
   private extraction?: Promise<boolean>;
@@ -122,6 +134,9 @@ export class Runtime {
     compactionMs: 0,
     managed: 0,
     unmanaged: 0,
+    contextWindow: 0,
+    piTokens: null as number | null,
+    managedBudget: 0,
     postInput: 0,
   };
   private post = false;
@@ -130,7 +145,7 @@ export class Runtime {
     readonly c: Config,
     readonly access: Access,
   ) {
-    if (!access.valid(ctx)) throw Error("permission changed");
+    if (!access.valid(ctx)) throw Error("scope changed");
     const session = ctx.sessionManager.getSessionId();
     this.dir = join(access.parent, hash(session));
     this.file = ctx.sessionManager.getSessionFile() ? join(this.dir, "memory.sqlite") : ":memory:";
@@ -162,7 +177,7 @@ export class Runtime {
     }
   }
   sync(ctx: Context, full = false) {
-    if (!this.access.valid(ctx)) throw Error("permission changed");
+    if (!this.access.valid(ctx)) throw Error("scope changed");
     const sm = ctx.sessionManager;
     if (sm.getSessionId() !== this.db.session) throw Error("scope changed");
     const leaf = sm.getLeafId();
@@ -208,6 +223,12 @@ export class Runtime {
     }
     this.failure = reason;
   }
+  private contextWarning(ctx: Context, issue = "") {
+    if (issue === this.contextIssue) return;
+    this.contextIssue = issue;
+    if (issue) ctx.ui.notify(`PMK: ${issue}`, "warning");
+    ctx.ui.setStatus("pmk-context", issue ? `PMK: ${issue}` : undefined);
+  }
   private fallback(ctx: Context, reason: string) {
     this.totals.fallbacks++;
     this.warn(ctx, `${reason}; native fallback (outside PMK budget)`);
@@ -220,58 +241,73 @@ export class Runtime {
     this.wake = setTimeout(() => this.maintain(ctx, true), delay);
     this.wake.unref();
   }
-  // Maintenance and a simultaneous checkpoint can await the same transaction.
-  // Count its outcome once, including validation/commit, not once per waiter.
-  private extract(ctx: Context, signal: AbortSignal, force: boolean, automatic: boolean) {
-    if (this.extraction) return this.extraction;
-    const [head] = this.db.pending(1);
+  // Imports hold exclusive runtime access. Only an actual provider dispatch
+  // followed by commit can close the circuit, not a local outcome or cache hit.
+  private async attempt(
+    ctx: Context,
+    kernel: Kernel,
+    signal: AbortSignal,
+    force: boolean,
+    dispatched: () => number,
+  ) {
+    const [head] = kernel.db.pending(1);
     if (!head) return false;
     const local = mechanical(head);
-    const open = this.workerFailures >= 2;
-    if (!local && (Date.now() < this.retryAt || (open && automatic))) return false;
-    this.probing = open && !local;
-    // Reserve the slot before dispatch: cancelling cannot refund a paid probe.
-    if (this.probing) this.retryAt = Date.now() + probeDelay;
-    const calls = this.kernel.metrics.calls;
-    this.extraction = this.kernel
-      .run(signal, force || !!this.workerFailures, !this.workerFailures)
-      .then(
-        (progress) => {
-          if (progress && this.kernel.metrics.calls > calls && this.workerFailures) {
-            this.workerFailures = this.retryAt = 0;
-            clearTimeout(this.wake);
-            this.failure = "";
-            ctx.ui.setStatus("pmk", undefined);
-          }
-          return progress;
-        },
-        (error: unknown) => {
-          if (
-            !this.active ||
-            this.blocked ||
-            !this.access.valid(ctx) ||
-            (error instanceof Error && error.message === "worker aborted" && !this.catchUpTimedOut)
-          )
-            return false;
-          if (local) {
-            this.warn(ctx, "local archival unavailable");
-            return false;
-          }
-          this.workerFailures++;
-          clearTimeout(this.wake);
-          if (this.workerFailures === 1) {
-            this.retryAt = Date.now() + retryDelay;
-            this.schedule(ctx, retryDelay + 1);
-            this.warn(ctx, "worker unavailable; one retry scheduled");
-          } else {
-            this.retryAt = Date.now() + probeDelay;
-            this.warn(ctx, "worker circuit open; probe on later activity after cooldown");
-          }
-          return false;
-        },
-      )
+    if (!local && Date.now() < this.retryAt) return false;
+    this.probing = this.workerFailures >= 2 && !local;
+    const before = dispatched();
+    try {
+      const progress = await kernel.run(signal, force || !!this.workerFailures, !this.workerFailures);
+      if (progress && dispatched() > before && this.workerFailures) {
+        this.workerFailures = this.retryAt = 0;
+        clearTimeout(this.wake);
+        this.failure = "";
+        ctx.ui.setStatus("pmk", undefined);
+      }
+      return progress;
+    } catch (error) {
+      if (
+        !this.active ||
+        !this.access.valid(ctx) ||
+        (this.blocked && kernel === this.kernel) ||
+        ((signal.aborted || (error instanceof WorkerFailure && error.code === "aborted")) &&
+          !this.catchUpTimedOut)
+      ) {
+        if (this.probing && dispatched() > before) this.retryAt = Date.now() + probeDelay;
+        throw new WorkerFailure("aborted");
+      }
+      if (local) {
+        this.warn(ctx, "local archival unavailable");
+        throw new WorkerFailure("commit");
+      }
+      const failure = this.catchUpTimedOut
+        ? new WorkerFailure("timeout")
+        : error instanceof WorkerFailure
+          ? error
+          : new WorkerFailure("job");
+      this.lastFailure = failure.code;
+      this.workerFailures++;
+      clearTimeout(this.wake);
+      if (this.workerFailures === 1) {
+        this.retryAt = Date.now() + retryDelay;
+        if (!this.blocked) this.schedule(ctx, retryDelay + 1);
+        this.warn(ctx, `${failure.message}; one retry scheduled`);
+      } else {
+        this.retryAt = Date.now() + probeDelay;
+        this.warn(ctx, `${failure.message}; worker circuit open; probe on later activity after cooldown`);
+      }
+      throw failure;
+    } finally {
+      this.probing = false;
+    }
+  }
+  // Maintenance and a simultaneous checkpoint await and count one transaction.
+  private extract(ctx: Context, signal: AbortSignal, force: boolean, automatic: boolean) {
+    if (this.extraction) return this.extraction;
+    if (automatic && this.workerFailures >= 2) return false;
+    this.extraction = this.attempt(ctx, this.kernel, signal, force, () => this.kernel.metrics.calls)
+      .catch(() => false)
       .finally(() => {
-        this.probing = false;
         this.extraction = undefined;
       });
     return this.extraction;
@@ -333,16 +369,17 @@ export class Runtime {
       }
       if (this.db.pending(1).length || leaf !== ctx.sessionManager.getLeafId() || this.closed || this.paused)
         return this.fallback(ctx, "incomplete coverage");
-      const suffix = e.branchEntries
-        .slice(e.branchEntries.findIndex((x) => x.id === kept))
-        .filter((x) => x.type === "message" || x.type === "custom_message");
-      const unmanaged = size(suffix) + cost(ctx.getSystemPrompt()) + size(pi.getAllTools()) + 1024;
-      const budget = headroom(this.c, ctx.model?.contextWindow ?? 0, unmanaged, ctx.model?.maxTokens);
+      const unmanaged = keptEstimate(e.branchEntries, kept, ctx.getSystemPrompt(), pi.getAllTools());
+      const window = Math.min(
+        ctx.model?.contextWindow ?? 0,
+        ctx.getContextUsage?.()?.contextWindow ?? Infinity,
+      );
+      const budget = headroom(this.c, window, unmanaged, ctx.model?.maxTokens);
       this.kernel.reset();
       const p = this.kernel.project(budget);
       signal.throwIfAborted();
       if (expired()) throw Error("deadline");
-      if (p.blocked) return this.fallback(ctx, "protected overflow; review @anchors");
+      if (p.blocked) return this.fallback(ctx, p.blockedBy === "headroom" ? noRoom : anchorsBlocked);
       const key = owner(leaf, kept, p.summary);
       this.db.saveCheckpoint({ key, leaf, summary: p.summary, kept });
       this.candidate = key;
@@ -398,28 +435,38 @@ export class Runtime {
         this.owned !== undefined &&
         (m.summary === this.owned || m.summary === this.transient),
     );
-    const unmanaged = size(messages.filter((m) => m !== owned)) + 1024;
-    this.totals.unmanaged = unmanaged;
-    this.totals.managed = 0;
-    const budget = headroom(this.c, ctx.model?.contextWindow ?? 0, unmanaged, ctx.model?.maxTokens);
+    const estimate = contextEstimate(
+      ctx,
+      messages.filter((m) => m !== owned),
+    );
+    const budget = headroom(this.c, estimate.contextWindow, estimate.unmanaged, ctx.model?.maxTokens);
+    Object.assign(this.totals, estimate, { managed: 0, managedBudget: budget });
     // A fork or a missing sidecar can inherit a PMK checkpoint before its
     // evidence has been reprocessed. Never replace it with an empty frontier.
     if (owned && this.recovering) {
       if (this.db.pending(1).length) {
         if (this.db.epoch || cost(this.owned!) + SUMMARY_WRAP > budget) {
-          this.warn(ctx, "checkpoint recovery pending; choose a larger model or allow catch-up");
+          this.contextWarning(ctx, "checkpoint recovery pending; allow catch-up");
           ctx.abort();
-        } else this.totals.managed = cost(this.owned!) + SUMMARY_WRAP;
+        } else {
+          this.contextWarning(ctx);
+          this.totals.managed = cost(this.owned!) + SUMMARY_WRAP;
+        }
         return;
       }
       this.recovering = false;
     }
+    if (!owned && budget <= RECALL_WRAP) {
+      this.contextWarning(ctx, `${noRoom}; optional recall skipped`);
+      return messages.length === e.messages.length ? undefined : { messages };
+    }
     const p = this.kernel.project(budget, undefined, !!owned);
     if (p.blocked) {
-      this.warn(ctx, "protected overflow; review @anchors or switch to larger model");
+      this.contextWarning(ctx, p.blockedBy === "headroom" ? noRoom : anchorsBlocked);
       if (owned) ctx.abort();
       return;
     }
+    this.contextWarning(ctx);
     const allowed = !this.disableRecall && !this.workerFailures;
     const recall = allowed ? p.recall : "";
     const used = (owned ? cost(p.summary) + SUMMARY_WRAP : 0) + (recall ? cost(recall) + RECALL_WRAP : 0);
@@ -472,13 +519,14 @@ export class Runtime {
           ? "backoff"
           : "closed";
     return {
-      authorized: true,
+      active: this.active && this.access.valid(ctx),
       conflict: this.otherOwner,
       paused: this.paused,
       import: this.progress,
       projectGeneration: this.project?.session,
       model: ctx.model?.id,
       workerModel: this.kernel.worker.name,
+      workerReasoning: this.c.worker.reasoning,
       session: hash(this.db.session).slice(0, 12),
       archiveBytes: this.file === ":memory:" ? null : statSync(this.file).size,
       ...stats,
@@ -489,12 +537,14 @@ export class Runtime {
       workerHealth: {
         state,
         consecutiveFailures: this.workerFailures,
+        lastFailure: this.lastFailure,
         retryAt: this.retryAt || null,
       },
       ...this.totals,
       metrics: this.kernel.metrics,
-      reason: this.failure,
-      optionalRecall: this.active && !this.disableRecall && !this.workerFailures,
+      reason: this.failure || this.contextIssue,
+      contextIssue: this.contextIssue || null,
+      optionalRecall: this.active && !this.disableRecall && !this.workerFailures && !this.contextIssue,
     };
   }
   private audience(ctx: Context) {
@@ -528,6 +578,8 @@ export class Runtime {
   async importProject(ctx: Context, selection: ImportSelection) {
     if (!this.active || !this.access.valid(ctx) || this.blocked || this.busy || !ctx.hasUI || !ctx.isIdle())
       throw Error("import not available");
+    if (Date.now() < this.retryAt)
+      return `Import deferred: worker cooling down until ${new Date(this.retryAt).toISOString()}. No files scanned.`;
     const controller = new AbortController();
     this.importing = controller;
     const signal = AbortSignal.any([
@@ -556,6 +608,18 @@ export class Runtime {
         worker: this.kernel.worker,
         price: this.kernel.worker.price,
         signal,
+        runBatch: async (kernel, dispatched) => {
+          const run = () => this.attempt(ctx, kernel, signal, true, dispatched);
+          try {
+            return await run();
+          } catch (error) {
+            if (this.workerFailures !== 1 || signal.aborted || !this.active || !this.access.valid(ctx))
+              throw error;
+            await timers.setTimeout(Math.max(1, this.retryAt - Date.now() + 1), undefined, { signal });
+            signal.throwIfAborted();
+            return run();
+          }
+        },
         report: (p) => {
           this.progress = p;
           ctx.ui.setStatus("pmk", `PMK import: ${p.phase} ${p.indexed ?? 0}/${p.total ?? "?"} · Esc cancels`);
@@ -578,7 +642,7 @@ export class Runtime {
                     `${p.sessions} historical Pi sessions; ${p.skipped} skipped. Current session stays separate. Imported documents will be preserved.`,
                   ]),
               `${p.unique} events, ${p.duplicates} duplicates, ~${p.bytes} bytes.`,
-              `Worker ${p.worker}: ~${p.estimatedCalls} calls, estimated USD ${estimate} (not a ceiling; retries and actual billing may vary).`,
+              `Worker ${p.worker} (reasoning: ${this.c.worker.reasoning}): ~${p.estimatedCalls} calls, estimated USD ${estimate} (not a ceiling; retries and actual billing may vary).`,
               "The provider will receive potentially sensitive content. Confirm only if authorized.",
               p.resume ? "Resume staged work." : "A new generation will be staged.",
               "Future sessions in this project can read imported history.",
@@ -608,6 +672,8 @@ export class Runtime {
     } catch (error) {
       this.progress = { ...this.progress, phase: signal.aborted ? "cancelled" : "failed" };
       if (signal.aborted) return "Cancelled; previous memory retained.";
+      if (error instanceof WorkerFailure)
+        return `Import stopped (${error.message}); previous memory retained. Check /pmk:status before resuming.`;
       throw error;
     } finally {
       controller.abort();

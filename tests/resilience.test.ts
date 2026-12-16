@@ -22,10 +22,12 @@ function setup(t: TestContext, reply: (call: number) => Promise<string>) {
     },
     model: { provider: "mock", id: "test", contextWindow: 128000, maxTokens: 4096 },
     modelRegistry: {
-      complete: async () => ({
-        usage: {},
-        content: [{ type: "text", text: await reply(++calls) }],
-        stopReason: "stop",
+      streamSimple: () => ({
+        result: async () => ({
+          usage: {},
+          content: [{ type: "text", text: await reply(++calls) }],
+          stopReason: "stop",
+        }),
       }),
     },
     getSystemPrompt: () => "",
@@ -58,6 +60,7 @@ test("checkpoint failure backs off once; archive stays searchable, coverage catc
   assert.equal(status().evidenceLag, 1);
   assert.equal(await compact(), undefined);
   assert.equal(status().workerHealth.state, "backoff");
+  assert.equal(status().workerHealth.lastFailure, "provider");
   assert.equal(status().evidenceCoverage, 1);
   assert.equal(status().evidenceLag, 0);
   assert.equal(status().semanticCoverage, 0);
@@ -104,6 +107,7 @@ test("persistent failure stops timers; one shared half-open call, no format retr
   probe.resolve("not JSON");
   assert.equal(await joined, undefined);
   assert.equal(status().workerHealth.consecutiveFailures, 3);
+  assert.equal(status().workerHealth.lastFailure, "json");
   assert.equal(status().semanticLag, 2);
   assert.equal(calls(), 3);
   await tick(899999);
@@ -197,6 +201,7 @@ test("checkpoint deadline counts once even when it interrupts background work", 
   await tick(60001);
   worker.abort(new DOMException("worker", "TimeoutError"));
   await flush();
+  assert.equal(status().workerHealth.lastFailure, "timeout");
   assert.equal(status().workerHealth.state, "open");
   assert.equal(status().semanticLag, 1);
   assert.equal(calls(), 2);

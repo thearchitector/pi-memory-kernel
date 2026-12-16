@@ -30,7 +30,7 @@ test("clean offline production tarball installs without host dependencies and lo
   const extensionPath = join(dir, "node_modules", "pi-memory-kernel");
   assert.ok(existsSync(join(extensionPath, "dist", "index.js")));
   assert.ok(!existsSync(join(dir, "node_modules/@earendil-works/pi-coding-agent")));
-  const fx = await fixture(t, [], { extensionPath, authorize: true });
+  const fx = await fixture(t, [], { extensionPath });
   await fx.prompt("keep seed 179", readBatch("alpha", "beta"), "done");
   await fx.runtime.session.compact();
   const cp = fx.runtime.session.sessionManager.getBranch().findLast((e) => e.type === "compaction")!;

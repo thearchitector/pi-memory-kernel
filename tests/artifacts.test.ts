@@ -250,7 +250,7 @@ test("secret markers in text aren't sent to the worker or searchable as link met
     assert.throws(() => prepareLinks(db, c, { ...meta, description, evidenceIds: ["b"] }));
 });
 test("observed Pi registration appears on the next tool turn and after reopening; forks isolate later links", async (t) => {
-  const { runtime, requests, prompt, bind } = await fixture(t, [pmk], { authorize: true });
+  const { runtime, requests, prompt, bind } = await fixture(t, [pmk]);
   await prompt("retain the exact value", "result [alpha]: compression 78.32");
   const id = runtime.session.sessionManager.getLeafId()!;
   const tool = (name: string, args: object) =>

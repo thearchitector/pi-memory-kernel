@@ -1,10 +1,19 @@
 import { z } from "zod";
 import { type ArtifactReceipt, cues, evidenceId, identity } from "./artifacts.js";
 import type { Config } from "./config.js";
-import type { MemoryStore, Piece, RecordVersion } from "./contract.js";
+import type { Job, MemoryStore, Piece, RecordVersion } from "./contract.js";
 import { descriptor, type Projection, project, ref, terms } from "./projection.js";
 import { cost, hash, idSchema, short } from "./source.js";
-import { instruction, limits, pack, protocol, validate, type Worker } from "./worker.js";
+import {
+  type FailureCode,
+  instruction,
+  limits,
+  pack,
+  protocol,
+  validate,
+  type Worker,
+  WorkerFailure,
+} from "./worker.js";
 
 const STREAM = 67108864;
 export const lookup = z.strictObject({
@@ -60,6 +69,8 @@ export class Kernel {
   readonly metrics = {
     calls: 0,
     retries: 0,
+    reductions: 0,
+    lastRejection: null as FailureCode | null,
     failed: 0,
     workerMs: 0,
     inputMax: 0,
@@ -85,6 +96,7 @@ export class Kernel {
     return [...new Set([...this.db.artifactKeys(keys), ...(this.library?.artifactKeys(keys) ?? [])])];
   }
   private inflight?: Promise<boolean>;
+  private recovery?: { generation: number; through: number; limit: number };
   private stop = new AbortController();
   private library?: MemoryStore;
   attach(library?: MemoryStore) {
@@ -129,11 +141,18 @@ export class Kernel {
   async drain() {
     while (await this.run()) {}
   }
-  private async extract(signal: AbortSignal, force: boolean, repair: boolean) {
+  private async extract(signal: AbortSignal, force: boolean, repair: boolean): Promise<boolean> {
     const db = this.db,
       c = this.cfg,
-      m = this.metrics,
-      pending = db.pending(128);
+      m = this.metrics;
+    signal.throwIfAborted();
+    const recovery = this.recovery;
+    let pending = db.pending(128);
+    if (recovery) {
+      if (recovery.generation !== db.generation || !pending.length || pending[0].pos > recovery.through)
+        this.recovery = undefined;
+      else pending = pending.slice(0, recovery.limit).filter((p) => p.pos <= recovery.through);
+    }
     let parts = pending;
     const lane = this.importing && pending.length ? db.origin(pending[0].id)?.session : undefined;
     if (this.importing && pending.length) {
@@ -149,7 +168,8 @@ export class Kernel {
       db.apply(j, parts, []);
       return true;
     }
-    if (!parts.length || (!force && !signalNeeded(parts, c.observeAfterTokens))) return false;
+    if (!parts.length || (!force && !this.recovery && !signalNeeded(parts, c.observeAfterTokens)))
+      return false;
     const start = performance.now(),
       { input, output } = limits(this.worker, c);
     const query = terms(parts[0].text).slice(0, 4).join(" ");
@@ -160,6 +180,7 @@ export class Kernel {
     ];
     const b = pack(
       input,
+      output,
       parts,
       [
         ...new Map(
@@ -170,43 +191,74 @@ export class Kernel {
       ],
       db.anchors(4),
     );
-    const j = db.begin(b.parts, `${this.worker.name}@${protocol}:${hash(instruction).slice(0, 12)}`);
+    let j: Job;
     try {
-      let records: RecordVersion[] = [];
-      for (let attempt = 0; attempt <= 1; attempt++) {
+      j = db.begin(
+        b.parts,
+        `${this.worker.name}@${c.worker.reasoning}:${protocol}:${hash(instruction).slice(0, 12)}`,
+      );
+    } catch {
+      throw new WorkerFailure("job");
+    }
+    let stage: FailureCode = "provider";
+    try {
+      let records: RecordVersion[];
+      let hint = "";
+      while (true) {
         signal.throwIfAborted();
-        const prompt = (attempt ? "Invalid JSON or references. Follow schema exactly.\n" : "") + b.prompt;
-        if (cost(prompt) > input) throw Error("worker input overflow");
+        const prompt = hint + b.prompt;
+        if (cost(prompt) > input) throw new WorkerFailure("input");
         m.calls++;
         m.inputMax = Math.max(m.inputMax, cost(prompt));
-        const raw = await abortable(this.worker.complete(prompt, output, signal), signal);
-        m.outputMax = Math.max(m.outputMax, cost(raw));
         try {
-          if (cost(raw) > output) throw Error("worker response overflow");
+          const raw = await abortable(this.worker.complete(prompt, output, signal), signal);
+          m.outputMax = Math.max(m.outputMax, cost(raw));
+          if (cost(raw) > output) throw new WorkerFailure("output");
           records = validate(raw, b, j);
           break;
-        } catch {
-          if (attempt || !repair) throw Error("invalid transaction");
+        } catch (error) {
+          if (!(error instanceof WorkerFailure) || !error.repair) throw error;
+          m.lastRejection = error.code;
+          if (hint || !repair) throw error;
+          hint = `Invalid JSON or operation: ${error.repair}\n`;
           m.retries++;
         }
       }
       signal.throwIfAborted();
+      stage = "commit";
       db.apply(j, b.parts, records);
       m.invalidated += records.filter(
         (r) => r.operation === "SUPERSEDE" || r.operation === "CONTRADICT",
       ).length;
       if (records.length) this.reset();
       return true;
-    } catch {
-      db.fail(j);
+    } catch (error) {
+      const failure = signal.aborted
+        ? new WorkerFailure(signal.reason?.name === "TimeoutError" ? "timeout" : "aborted")
+        : error instanceof WorkerFailure
+          ? error
+          : new WorkerFailure(stage);
+      db.fail(j, failure.code);
+      // Only a rejected proposal can trigger subdivision. Never skip the head,
+      // renew the deadline, cross a branch, or fan out on an outage/probe.
+      if (
+        (repair || this.recovery) &&
+        failure.repair &&
+        b.parts.length > 1 &&
+        j.generation === db.generation
+      ) {
+        this.recovery = {
+          generation: j.generation,
+          through: this.recovery?.through ?? j.end,
+          limit: Math.ceil(b.parts.length / 2),
+        };
+        if (repair) {
+          m.reductions++;
+          return this.extract(signal, true, false);
+        }
+      }
       m.failed++;
-      throw Error(
-        signal.aborted
-          ? signal.reason?.name === "TimeoutError"
-            ? "worker timeout"
-            : "worker aborted"
-          : "worker transaction failed",
-      );
+      throw failure;
     } finally {
       m.workerMs += performance.now() - start;
     }

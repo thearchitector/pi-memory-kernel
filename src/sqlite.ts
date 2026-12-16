@@ -2,6 +2,7 @@ import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlit
 import { type ArtifactHit, type ArtifactSearch, fingerprint } from "./artifacts.js";
 import type { Checkpoint, Job, MemoryStore, Piece, RecordVersion, Search } from "./contract.js";
 import { hash, type Origin, type Source, split } from "./source.js";
+import type { FailureCode } from "./worker.js";
 
 const schema = `
 CREATE TABLE state(session TEXT PRIMARY KEY,generation INTEGER NOT NULL);
@@ -698,10 +699,17 @@ export class SqliteStore implements MemoryStore {
       return { key, generation: this.generation, prev, start, end, cutoff, epoch, attempt: j.attempt, model };
     });
   }
-  fail(job: Job) {
+  fail(job: Job, code: FailureCode) {
     this.batch(() => {
+      // Failed jobs have no coverage receipt. Keep only a diagnostic code;
+      // a later successful apply replaces it with the verified piece list.
       if (job.generation === this.generation)
-        this.run("UPDATE job SET status='failed' WHERE k=? AND status='running'", job.key);
+        this.run(
+          "UPDATE job SET status='failed',receipt=? WHERE k=? AND attempt=? AND status='running'",
+          JSON.stringify({ failure: code }),
+          job.key,
+          job.attempt,
+        );
     });
   }
   apply(j: Job, parts: Piece[], changes: RecordVersion[]) {
@@ -811,15 +819,22 @@ export class SqliteStore implements MemoryStore {
     this.batch(() => this.run("DELETE FROM checkpoint WHERE k=? AND confirmed IS NULL", key));
   }
   stats() {
+    const { n, k } = this.cursor;
     return {
       ...this.one(
-        `SELECT (SELECT count(*) FROM path) entries,(SELECT count(*) FROM piece) pieces,(SELECT count(*) FROM head) records,(SELECT count(*) FROM live WHERE n>?) lag,(SELECT count(*) FROM applied) jobs,(SELECT count(*) FROM job WHERE status='failed') failures`,
-        this.cursor.n,
+        `SELECT (SELECT count(*) FROM path) entries,(SELECT count(*) FROM piece) pieces,
+          (SELECT count(*) FROM head) records,(SELECT count(*) FROM live WHERE n>?) lag,
+          (SELECT count(*) FROM live WHERE n<=?) coverage,(SELECT count(*) FROM applied) jobs,
+          (SELECT count(*) FROM job j JOIN live l ON l.n=j.end AND l.id=j.cutoff
+            WHERE status='failed' AND j.prev=? AND j.epoch=?) failures`,
+        n,
+        n,
+        k,
+        this.epoch,
       ),
       leaf: this.leaf,
       generation: this.generation,
-      coverage: this.cursor.n,
-      cutoff: this.one("SELECT cutoff FROM job WHERE k=?", this.cursor.k)?.cutoff ?? null,
+      cutoff: this.one("SELECT cutoff FROM job WHERE k=?", k)?.cutoff ?? null,
       topics: this.one("SELECT count(DISTINCT t) n FROM topic JOIN head USING(v)").n,
     };
   }

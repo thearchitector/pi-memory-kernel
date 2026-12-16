@@ -1,6 +1,6 @@
 # Artifact and long-session implementation plan
 
-PMK exposes two tools, two commands and two optional settings. All memory operations require project authorization.
+PMK exposes two tools, two commands and two optional settings. Memory starts automatically within the active project and session. Import requires user confirmation.
 
 | Step | Implementation | Acceptance evidence |
 | --- | --- | --- |

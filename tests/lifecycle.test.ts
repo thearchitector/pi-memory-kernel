@@ -3,9 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fake } from "../bench/fake.js";
-import { authorize, settings } from "../src/access.js";
+import { resolveAccess, settings } from "../src/access.js";
 import { config } from "../src/config.js";
 import pmk from "../src/index.js";
 import { Runtime, validBoundary } from "../src/pi.js";
@@ -62,10 +63,12 @@ function harness(t: TestContext) {
     model: { id: "test", provider: "faux", contextWindow: 128000, maxTokens: 4096 },
     modelRegistry: {
       find: () => undefined,
-      complete: async (_m: unknown, { messages }: any, { maxTokens, signal }: any) => ({
-        stopReason: "stop",
-        usage: {},
-        content: [{ type: "text", text: await fake.complete(messages[0].content, maxTokens, signal) }],
+      streamSimple: (_m: unknown, { messages }: any, { maxTokens, signal }: any) => ({
+        result: async () => ({
+          stopReason: "stop",
+          usage: {},
+          content: [{ type: "text", text: await fake.complete(messages[0].content, maxTokens, signal) }],
+        }),
       }),
     },
     ui: {
@@ -212,12 +215,141 @@ test("manifest command shows a bounded review prompt and imports only on user ap
   const result = await tools.pmk_recall("q", { scope: "project", query: "curatedBaltic" }, null, null, ctx);
   assert.match(result.content[0].text, /curatedBaltic/);
 });
+test("live and confirmed import work share cooldown, one cancellable retry and one paid probe", async (t) => {
+  const { ctx, cwd, add } = harness(t);
+  const c = config();
+  const access = (await resolveAccess(ctx, c, new AbortController().signal))!;
+  const runtime = new Runtime(ctx, c, access);
+  t.after(() => runtime.close());
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100000 });
+  let calls = 0,
+    confirms = 0;
+  ctx.ui.confirm = async () => {
+    confirms++;
+    return true;
+  };
+  ctx.modelRegistry.streamSimple = () => ({
+    result: async () => {
+      calls++;
+      if (calls <= 2) throw Error("sensitive provider message");
+      return {
+        stopReason: "stop",
+        usage: {},
+        content: [
+          { type: "text", text: JSON.stringify({ version: 1, ops: [{ op: "ARCHIVE_ONLY", cite: [0] }] }) },
+        ],
+      };
+    },
+  });
+  writeFileSync(join(cwd, "report"), "task: verify claim");
+  const run = () => runtime.importProject(ctx, { paths: ["report"] });
+  const state = () => runtime.status(ctx);
+  const first = run();
+  for (let i = 0; i < 1000 && state().workerHealth.state !== "backoff"; i++) await flush();
+  assert.equal(state().workerHealth.lastFailure, "provider");
+  assert.equal(calls, 1);
+  t.mock.timers.tick(60002);
+  assert.match(await first, /previous memory retained/);
+  assert.equal(calls, 2);
+  assert.equal(state().workerHealth.state, "open");
+  assert.equal(state().import?.failure, "provider");
+  assert.doesNotMatch(JSON.stringify(state()), /sensitive provider/);
+  add("a", "task: live", "user");
+  runtime.sync(ctx);
+  runtime.maintain(ctx);
+  await flush();
+  assert.equal(calls, 2);
+  assert.match(await run(), /cooling down/);
+  assert.equal(confirms, 1);
+  t.mock.timers.tick(900001);
+  assert.match(await run(), /activated/);
+  assert.equal(calls, 3);
+  assert.equal(state().workerHealth.state, "closed");
+  assert.equal(state().workerHealth.lastFailure, "provider");
+  assert.equal(state().import?.failure, undefined);
+});
+
+test("cancelling an import during worker backoff never dispatches its delayed retry", async (t) => {
+  const { ctx, cwd } = harness(t);
+  const c = config();
+  const runtime = new Runtime(ctx, c, (await resolveAccess(ctx, c, new AbortController().signal))!);
+  t.after(() => runtime.close());
+  const abort = new AbortController();
+  ctx.signal = abort.signal;
+  let calls = 0;
+  ctx.modelRegistry.streamSimple = () => {
+    calls++;
+    throw Error("sensitive provider error");
+  };
+  ctx.ui.notify = (s: string) => {
+    if (s.includes("one retry")) setImmediate(() => abort.abort());
+  };
+  writeFileSync(join(cwd, "report"), "task: inspect");
+  assert.match(await runtime.importProject(ctx, { paths: ["report"] }), /Cancelled/);
+  assert.equal(calls, 1);
+  assert.equal(runtime.status(ctx).import?.phase, "cancelled");
+  assert.equal(runtime.status(ctx).workerHealth.consecutiveFailures, 1);
+  assert.equal(runtime.blocked, false);
+});
+
+test("large native tool data uses Pi token usage and the visible content floor, not serialized details", async (t) => {
+  const { ctx, pi, add, entries, compact, notices, aborted } = harness(t);
+  ctx.model.contextWindow = 272000;
+  ctx.model.maxTokens = 128000;
+  let tokens: number | null = 76588;
+  ctx.getContextUsage = () => ({ tokens, contextWindow: 272000 });
+  add("a", "decision: choose quartz", "user");
+  add("b", "task: investigate quartz");
+  const c = config();
+  const runtime = new Runtime(ctx, c, (await resolveAccess(ctx, c, new AbortController().signal))!);
+  t.after(() => runtime.close());
+  await runtime.kernel.drain();
+  const messages = [
+    { role: "system", content: "s".repeat(50000) },
+    {
+      role: "toolResult",
+      content: [{ type: "text", text: "x".repeat(180000) }],
+      details: { opaque: "y".repeat(300000) },
+    },
+  ];
+  const project = () => runtime.context({ messages } as any, ctx);
+  const status = () => runtime.status(ctx);
+  assert.ok(project()?.messages.some((m) => m.role === "custom"));
+  assert.equal(status().unmanaged, 76588 + 1024);
+  assert.equal(status().managedBudget, 20000);
+  assert.ok(status().managed > 0 && status().managed <= 8000);
+  assert.equal(status().metrics.lastLayers.anchors, 0);
+  tokens = null;
+  project();
+  assert.ok(status().unmanaged > 57500 && status().unmanaged < 80000);
+  tokens = 260000;
+  assert.equal(project(), undefined);
+  assert.equal(status().managed, 0);
+  assert.equal(status().optionalRecall, false);
+  assert.match(status().contextIssue!, /headroom/);
+  runtime.warn(ctx, "unrelated warning");
+  project();
+  assert.equal(notices.filter((s) => s.includes("headroom")).length, 1);
+  assert.doesNotMatch(notices.join(" "), /anchors/);
+  assert.equal(aborted(), 0);
+  // Pre-compaction usage describes the discarded prefix, not the kept suffix.
+  entries.at(-1).message.details = { ignored: "a".repeat(400000) };
+  assert.ok((await runtime.compact(compact(), ctx, pi))?.compaction);
+  tokens = 70000;
+  project();
+  assert.equal(status().contextIssue, null);
+  assert.equal(status().optionalRecall, true);
+  messages[0].content = "界".repeat(125000);
+  assert.equal(project(), undefined);
+  assert.equal(status().managedBudget, 0);
+});
+
 test("candidate crash reconciliation against actual persisted boundary and summary; repeated context, smaller window, edit omission", async (t) => {
   const { ctx, pi, add, entries, compact, aborted } = harness(t);
   add("a", "alpha constraint", "user");
   add("b", "task: investigate yellowBeta");
   const c = config();
-  const access = (await authorize(ctx, c, new AbortController().signal))!;
+  const access = (await resolveAccess(ctx, c, new AbortController().signal))!;
   let r = new Runtime(ctx, c, access);
   const result = (await r.compact(compact(), ctx, pi))!.compaction!;
   assert.equal(r.db.checkpoint(), undefined);
@@ -247,7 +379,7 @@ test("coverage before threshold or overflow; cancellation, failed and conflictin
   add("a", "alpha", "user");
   add("b", "decision: beta test");
   const no = config({ compactionCatchUpMaxChunks: 0 });
-  const access = (await authorize(ctx, no, new AbortController().signal))!;
+  const access = (await resolveAccess(ctx, no, new AbortController().signal))!;
   let r = new Runtime(ctx, no, access);
   assert.equal(await r.compact(compact("threshold"), ctx, pi), undefined);
   assert.ok(r.status(ctx).fallbacks);
@@ -293,21 +425,25 @@ test("worker through Pi registry is bounded, authenticated by host and tool-free
   let calls = 0;
   add("u", "goal", "user");
   ctx.modelRegistry = {
-    complete: async (_m: unknown, context: any, options: any) => {
-      calls++;
-      assert.ok(!context.tools);
-      assert.equal(context.messages.length, 1);
-      assert.ok(options.maxTokens <= 4000);
-      return {
-        stopReason: "stop",
-        content: [
-          { type: "text", text: JSON.stringify({ version: 1, ops: [{ op: "ARCHIVE_ONLY", cite: [0] }] }) },
-        ],
-        usage: { input: 70, output: 12, cacheRead: 34, cacheWrite: 0, cost: { total: 0.002 } },
-      };
-    },
+    streamSimple: (model: any, context: any, options: any) => ({
+      result: async () => {
+        calls++;
+        assert.equal(options.reasoning, undefined);
+        assert.equal(model.maxTokens, options.maxTokens);
+        assert.ok(!context.tools);
+        assert.equal(context.messages.length, 1);
+        assert.ok(options.maxTokens <= 4000);
+        return {
+          stopReason: "stop",
+          content: [
+            { type: "text", text: JSON.stringify({ version: 1, ops: [{ op: "ARCHIVE_ONLY", cite: [0] }] }) },
+          ],
+          usage: { input: 70, output: 12, cacheRead: 34, cacheWrite: 0, cost: { total: 0.002 } },
+        };
+      },
+    }),
   };
-  const access = (await authorize(ctx, config(), new AbortController().signal))!;
+  const access = (await resolveAccess(ctx, config(), new AbortController().signal))!;
   const r = new Runtime(ctx as ExtensionContext, config(), access);
   await r.kernel.drain();
   assert.equal(r.status(ctx).worker.cacheRead, 34);
@@ -318,16 +454,46 @@ test("worker through Pi registry is bounded, authenticated by host and tool-free
   assert.throws(() => new SqliteStore(r.file, "test"));
   db.close();
 });
-test("only workerModel and exclude are public; environment settings are ignored", (t) => {
+test("worker reasoning alone applies to document imports without changing the main model", async (t) => {
+  const { agent, cwd, ctx, pi, events, commands, notices } = harness(t);
+  writeFileSync(join(agent, "pmk.json"), JSON.stringify({ worker: { reasoning: "low" } }));
+  writeFileSync(join(cwd, "notes"), "lesson: mineral sample");
+  ctx.thinkingLevel = "high";
+  ctx.model.reasoning = true;
+  const stream = ctx.modelRegistry.streamSimple;
+  const calls: string[] = [];
+  ctx.modelRegistry.streamSimple = (model: any, context: any, options: any) => {
+    assert.equal(model.id, ctx.model.id);
+    assert.equal(model.maxTokens, 4000);
+    calls.push(options.reasoning);
+    return stream(model, context, options);
+  };
+  ctx.ui.confirm = async (_: string, body: string) => {
+    assert.match(body, /faux\/test \(reasoning: low\)/);
+    return true;
+  };
+  pmk(pi);
+  await events.session_start({}, ctx);
+  t.after(() => events.session_shutdown());
+  await commands["pmk:import"]("notes", ctx);
+  await commands["pmk:status"]("", ctx);
+  const status = JSON.parse(notices.at(-1)!);
+  assert.equal(status.workerReasoning, "low");
+  assert.equal(status.import.phase, "active");
+  assert.deepEqual(calls, ["low"]);
+  assert.equal(ctx.thinkingLevel, "high");
+  assert.equal(ctx.model.maxTokens, 4096);
+});
+test("only worker.model, worker.reasoning and exclude are public; environment settings are ignored", (t) => {
   const { agent } = harness(t);
   const file = join(agent, "pmk.json");
   const old = process.env.PMK_CONFIG;
-  process.env.PMK_CONFIG = '{"enabled":false,"workerModel":"leak/wrong"}';
+  process.env.PMK_CONFIG = '{"worker":{"model":"leak/wrong","reasoning":"high"}}';
   t.after(() => {
     if (old === undefined) delete process.env.PMK_CONFIG;
     else process.env.PMK_CONFIG = old;
   });
-  assert.equal(settings().workerModel, undefined);
+  assert.deepEqual(settings().worker, { reasoning: "off" });
   assert.deepEqual(settings().exclude, []);
   for (const bad of [
     { mode: "active" },
@@ -335,7 +501,13 @@ test("only workerModel and exclude are public; environment settings are ignored"
     { workerMode: "fake" },
     { coding: true },
     { managedMaxTokens: 20000 },
-    { workerModel: "bad" },
+    { workerModel: "test/mini" },
+    { worker: "test/mini" },
+    { worker: { model: "bad" } },
+    { worker: { reasoning: "auto" } },
+    { worker: { reasoning: true } },
+    { worker: { thinking: "medium" } },
+    { reasoning: "high" },
     { exclude: [""] },
     null,
     [],
@@ -343,12 +515,15 @@ test("only workerModel and exclude are public; environment settings are ignored"
     writeFileSync(file, JSON.stringify(bad));
     assert.throws(() => settings());
   }
-  writeFileSync(file, JSON.stringify({ workerModel: "foo/test/model", exclude: ["private"] }));
-  assert.equal(settings().workerModel, "foo/test/model");
+  for (const reasoning of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+    const worker = { model: "foo/test/model", reasoning };
+    writeFileSync(file, JSON.stringify({ worker, exclude: ["private"] }));
+    assert.deepEqual(settings().worker, worker);
+  }
   assert.deepEqual(settings().exclude, ["private"]);
 });
 
-test("decline or no UI means no store, reads, extraction, injection, compaction or import", async (t) => {
+test("a mismatched session header prevents storage, reads, inference, tools and compaction", async (t) => {
   const { ctx, agent, pi, events, commands, tools, add, compact, notices } = harness(t);
   add("s", "secret", "user");
   pmk(pi);
@@ -359,15 +534,12 @@ test("decline or no UI means no store, reads, extraction, injection, compaction 
     reads++;
     return [];
   };
-  ctx.modelRegistry.complete = () => {
+  ctx.modelRegistry.streamSimple = () => {
     calls++;
   };
-  ctx.ui.confirm = async (_: string, body: string) => {
+  ctx.sessionManager.getHeader = () => ({ cwd: agent });
+  ctx.ui.confirm = async () => {
     prompts++;
-    assert.match(body, /faux\/test/);
-    assert.match(body, /charges/);
-    assert.match(body, /unencrypted/);
-    assert.match(body, /secrets/);
     return false;
   };
   for (const ui of [true, false]) {
@@ -390,19 +562,20 @@ test("decline or no UI means no store, reads, extraction, injection, compaction 
     assert.equal(await events.session_before_compact(compact(), ctx), undefined);
     await commands["pmk:import"]("", ctx);
     await commands["pmk:status"]("", ctx);
-    assert.equal(JSON.parse(notices.at(-1)!).authorized, false);
+    assert.equal(JSON.parse(notices.at(-1)!).active, false);
     assert.match(
       (await tools.pmk_recall("q", { query: "secret" }, null, null, ctx)).content[0].text,
       /unavailable/,
     );
     await events.session_shutdown();
   }
-  assert.deepEqual([prompts, reads, calls], [1, 0, 0]);
+  assert.deepEqual([prompts, reads, calls], [0, 0, 0]);
   assert.equal(existsSync(join(agent, "pmk")), false);
 });
 
-test("consent survives restart, follows resolved destinations and exclusion scope, never falls back to another worker", async (t) => {
-  const { ctx, agent, pi, events, commands, notices, cwd } = harness(t);
+test("automatic interactive and headless startup respects model changes, exclusions and project isolation", async (t) => {
+  const { ctx, agent, pi, events, commands, notices, add, tools } = harness(t);
+  add("s", "private marker", "user");
   pmk(pi);
   t.after(() => events.session_shutdown());
   let prompts = 0;
@@ -416,36 +589,40 @@ test("consent survives restart, follows resolved destinations and exclusion scop
   };
   await events.session_start({}, ctx);
   assert.equal((await status()).workerModel, "faux/test");
+  assert.equal((await status()).workerReasoning, "off");
+  assert.equal((await status()).evidenceCoverage, 1);
+  const recall = async () =>
+    (await tools.pmk_recall("q", { evidenceIds: ["s"] }, null, null, ctx)).content[0].text;
+  assert.match(await recall(), /private marker/);
   await events.session_shutdown();
   ctx.hasUI = false;
   await events.session_start({}, ctx);
-  assert.equal((await status()).authorized, true);
+  assert.equal((await status()).active, true);
+  await commands["pmk:import"]("", ctx);
+  assert.match(notices.at(-1)!, /import unavailable/);
   ctx.model = { ...ctx.model, provider: "other" };
-  await events.model_select({}, ctx);
-  assert.equal((await status()).authorized, false);
-  ctx.hasUI = true;
+  assert.match(await recall(), /unavailable/);
   await events.model_select({}, ctx);
   assert.equal((await status()).workerModel, "other/test");
   const file = join(agent, "pmk.json");
-  writeFileSync(file, JSON.stringify({ workerModel: "test/mini" }));
+  writeFileSync(file, JSON.stringify({ worker: { model: "test/mini" } }));
   await events.model_select({}, ctx);
-  assert.equal((await status()).authorized, false);
+  assert.equal((await status()).active, false);
   ctx.modelRegistry.find = () => ({ ...ctx.model, provider: "test", id: "mini" });
   await events.model_select({}, ctx);
   assert.equal((await status()).workerModel, "test/mini");
   ctx.model.baseUrl = "https://changed.invalid";
+  assert.match(await recall(), /unavailable/);
   await events.model_select({}, ctx);
-  writeFileSync(file, JSON.stringify({ workerModel: "test/mini", exclude: ["private"] }));
+  assert.match(await recall(), /private marker/);
+  writeFileSync(file, JSON.stringify({ worker: { model: "test/mini" }, exclude: ["private"] }));
   await events.model_select({}, ctx);
-  assert.equal(prompts, 5);
+  assert.match(await recall(), /excluded/);
+  assert.doesNotMatch(await recall(), /private marker/);
   ctx.cwd = agent;
-  await events.session_start({}, ctx);
-  assert.equal((await status()).authorized, false);
-  ctx.sessionManager.getHeader = () => ({ cwd: agent });
-  ctx.hasUI = false;
-  await events.session_start({}, ctx);
-  assert.equal((await status()).authorized, false);
-  assert.notEqual(agent, cwd);
+  assert.match(await recall(), /unavailable/);
+  assert.equal(prompts, 0);
+  assert.equal(existsSync(join(agent, "pmk", "permissions")), false);
 });
 test("prior foreign compaction prevents ownership without relying on handler order", async (t) => {
   const { pi, ctx, entries, events, add, compact } = harness(t);
@@ -467,16 +644,16 @@ test("prior foreign compaction prevents ownership without relying on handler ord
 test("a transient worker failure delegates, backs off, and automatically catches up", async (t) => {
   const { ctx, pi, add, compact } = harness(t);
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100000 });
-  const complete = ctx.modelRegistry.complete;
+  const stream = ctx.modelRegistry.streamSimple;
   let calls = 0;
-  ctx.modelRegistry.complete = async (...args: any[]) => {
+  ctx.modelRegistry.streamSimple = (...args: any[]) => {
     if (!calls++) throw Error("transient");
-    return complete(...args);
+    return stream(...args);
   };
   add("a", "goal", "user");
   add("b", "task: continue");
   const c = config(),
-    access = (await authorize(ctx, c, new AbortController().signal))!;
+    access = (await resolveAccess(ctx, c, new AbortController().signal))!;
   const r = new Runtime(ctx, c, access);
   t.after(() => r.close());
   r.maintain(ctx);
@@ -491,10 +668,10 @@ test("a transient worker failure delegates, backs off, and automatically catches
   assert.equal(r.status(ctx).optionalRecall, true);
   assert.ok(await r.compact(compact(), ctx, pi));
 });
-test("busy store recovers on later work using the existing receipt, without another dialog", async (t) => {
+test("busy store recovers automatically on later work", async (t) => {
   const { ctx, pi, events, commands, notices } = harness(t);
   const c = config(),
-    access = (await authorize(ctx, c, new AbortController().signal))!;
+    access = (await resolveAccess(ctx, c, new AbortController().signal))!;
   const held = new Runtime(ctx, c, access);
   ctx.ui.confirm = async () => assert.fail("no extra prompt");
   t.mock.timers.enable({ apis: ["Date"], now: 100000 });
@@ -506,7 +683,7 @@ test("busy store recovers on later work using the existing receipt, without anot
   t.mock.timers.tick(60001);
   await events.before_agent_start({}, ctx);
   await commands["pmk:status"]("", ctx);
-  assert.equal(JSON.parse(notices.at(-1)!).authorized, true);
+  assert.equal(JSON.parse(notices.at(-1)!).active, true);
 });
 test("inaccessible database fails open for ordinary Pi, without exposure of content", async (t) => {
   const { agent, ctx, events, pi, notices } = harness(t);

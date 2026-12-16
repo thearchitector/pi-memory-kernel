@@ -6,7 +6,7 @@ import pmk from "../src/index.js";
 import { fixture, readBatch } from "./pi-helpers.js";
 
 test("PMK installed in Pi: compact a split batch, resume, recall, and preserve provider roles", async (t) => {
-  const { runtime, prompt, bind, requests } = await fixture(t, [pmk], { authorize: true, keep: 535 });
+  const { runtime, prompt, bind, requests } = await fixture(t, [pmk], { keep: 535 });
   await prompt("preserve seed 179", readBatch("alpha", "beta"), "task [audit]: cross-check alpha and beta");
   await runtime.session.compact();
   const cp = runtime.session.sessionManager.getBranch().findLast((e) => e.type === "compaction")!;
@@ -33,13 +33,14 @@ test("PMK installed in Pi: compact a split batch, resume, recall, and preserve p
   );
   assert.doesNotMatch(readFileSync(file, "utf8"), /PMK\/1 recall/);
 });
-test("authorized configured worker uses actual Pi provider completion, separately from the agent stream", async (t) => {
-  const fx = await fixture(t, [pmk], { authorize: true, registryWorker: true });
+test("configured model and reasoning reach the Pi worker provider independently of the agent", async (t) => {
+  const fx = await fixture(t, [pmk], { registryWorker: true });
   let calls = 0;
   fx.worker.appendResponses(
     Array.from({ length: 4 }, () => (context: any, options: any) => {
       assert.equal(context.messages.length, 1);
       assert.match(context.messages[0].content, /PMK\/1/);
+      assert.equal(options.reasoning, "medium");
       assert.equal(options.maxRetries, 0);
       assert.equal(options.maxTokens, 4000);
       assert.ok(!context.tools);
@@ -57,35 +58,30 @@ test("authorized configured worker uses actual Pi provider completion, separatel
     /probe registry accepted/,
   );
 });
-test("PMK noninteractive first run delegates to native Pi", async (t) => {
+test("PMK starts automatically on a headless first run", async (t) => {
   const fx = await fixture(t, [pmk]);
   await fx.prompt("read", readBatch("alpha", "beta"), "done");
-  fx.queue("native summary");
   await fx.runtime.session.compact();
   assert.match(
     fx.runtime.session.sessionManager.getBranch().findLast((e) => e.type === "compaction")!.summary,
-    /native summary/,
+    /PMK\/1/,
   );
 });
 test("PMK keeps edited and abandoned content out of current tool/automatic recall on tree and fork", async (t) => {
-  const { runtime, prompt, requests, bind } = await fixture(
-    t,
-    [
-      pmk,
-      (pi) => {
-        pi.on("turn_end", (e) => {
-          if (JSON.stringify(e.message).includes("edit-cobalt"))
-            return {
-              entries: [
-                ...e.entries,
-                { type: "context_edit", targetId: e.messageEntryId, replacement: { content: "corrected" } },
-              ],
-            };
-        });
-      },
-    ],
-    { authorize: true },
-  );
+  const { runtime, prompt, requests, bind } = await fixture(t, [
+    pmk,
+    (pi) => {
+      pi.on("turn_end", (e) => {
+        if (JSON.stringify(e.message).includes("edit-cobalt"))
+          return {
+            entries: [
+              ...e.entries,
+              { type: "context_edit", targetId: e.messageEntryId, replacement: { content: "corrected" } },
+            ],
+          };
+      });
+    },
+  ]);
   await prompt("start", "decision: edit-cobalt");
   const shared = runtime.session.sessionManager.getLeafId()!;
   await prompt("go", "lesson: cobalt-branch");

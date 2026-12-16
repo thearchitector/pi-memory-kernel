@@ -63,6 +63,38 @@ test("identity, edit masking, digest, transactional rollback and branch visibili
   assert.equal(db.history("aR").length, 1);
   db.close();
 });
+test("failed job retains only a diagnostic code until a valid receipt replaces it", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pmk-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "db");
+  let db = new SqliteStore(file, "test");
+  db.append(a);
+  const parts = db.pending(1),
+    first = db.begin(parts, "test");
+  db.fail(first, "transition");
+  db.close();
+  const receipt = () => {
+    const sql = new DatabaseSync(file, { readOnly: true });
+    try {
+      return JSON.parse(String(sql.prepare("SELECT receipt FROM job WHERE k=?").get(first.key)?.receipt));
+    } finally {
+      sql.close();
+    }
+  };
+  assert.deepEqual(receipt(), { failure: "transition" });
+  db = new SqliteStore(file, "test");
+  assert.equal(db.stats().coverage, 0);
+  assert.equal(db.stats().failures, 1);
+  const next = db.begin(parts, "test");
+  db.fail(first, "provider");
+  db.apply(next, parts, []);
+  db.close();
+  assert.deepEqual(
+    receipt(),
+    parts.map((p) => [p.id, p.part, p.digest]),
+  );
+});
+
 test("SQLite restart, retry before commit and no replay after commit", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pmk-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { authorize, settings } from "./access.js";
+import { resolveAccess, settings } from "./access.js";
 import { prepareLinks } from "./artifacts.js";
 import { ManifestError, parseImport } from "./discovery.js";
 import { Runtime } from "./pi.js";
@@ -8,7 +8,7 @@ import { Runtime } from "./pi.js";
 export default function memoryKernel(pi: ExtensionAPI) {
   let runtime: Runtime | undefined;
   let lifecycle: AbortController | undefined;
-  let reason = "project authorization required";
+  let reason = "session not started";
   let retryAt = 0;
   function failed(ctx: ExtensionContext) {
     retryAt = Date.now() + 60000;
@@ -19,18 +19,18 @@ export default function memoryKernel(pi: ExtensionAPI) {
     }
     ctx.ui.notify(`PMK ${reason}. Native Pi remains enabled.`, "warning");
   }
-  async function start(ctx: ExtensionContext, interactive = true) {
+  async function start(ctx: ExtensionContext) {
     retryAt = 0;
     lifecycle?.abort();
     const controller = new AbortController();
     lifecycle = controller;
     const old = runtime;
     runtime = undefined;
-    reason = "project authorization or configured model required";
+    reason = "main or configured worker model unavailable";
     try {
       await old?.close();
       const c = settings();
-      const access = await authorize(ctx, c, controller.signal, interactive);
+      const access = await resolveAccess(ctx, c, controller.signal);
       if (!access || controller.signal.aborted) return;
       const current = new Runtime(ctx, c, access);
       runtime = current;
@@ -68,9 +68,9 @@ export default function memoryKernel(pi: ExtensionAPI) {
     }
   });
   pi.on("model_select", (_, ctx) => (lifecycle ? start(ctx) : undefined));
-  // Retry a blocked store on later work, never re-prompt or retry a refusal.
+  // Retry a blocked store on later work.
   pi.on("before_agent_start", async (_, ctx) => {
-    if (lifecycle && retryAt && Date.now() >= retryAt && !runtime?.blocked) await start(ctx, false);
+    if (lifecycle && retryAt && Date.now() >= retryAt && !runtime?.blocked) await start(ctx);
   });
   pi.on("input", (event, ctx) => {
     if (runtime?.blocked && event.text !== "/pmk:status") {
@@ -169,7 +169,7 @@ export default function memoryKernel(pi: ExtensionAPI) {
           content: [
             {
               type: "text" as const,
-              text: "Link not registered. Check authorization, metadata and current session targets.",
+              text: "Link not registered. Check PMK status, metadata and current session targets.",
             },
           ],
           details: {},
@@ -217,7 +217,7 @@ export default function memoryKernel(pi: ExtensionAPI) {
         return;
       }
       try {
-        ctx.ui.notify(JSON.stringify(runtime ? runtime.status(ctx) : { authorized: false, reason }), "info");
+        ctx.ui.notify(JSON.stringify(runtime ? runtime.status(ctx) : { active: false, reason }), "info");
       } catch {
         failed(ctx);
       }

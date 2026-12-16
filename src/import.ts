@@ -6,7 +6,7 @@ import { type Audience, Generations, type Progress, type Snapshot } from "./gene
 import { Kernel } from "./kernel.js";
 import { clean, cost, hash, type Source, toSource } from "./source.js";
 import { analyze, ancestry, entries, requireValid, sessionDigest } from "./transcript.js";
-import { instruction, limits, protocol, type Worker } from "./worker.js";
+import { instruction, limits, protocol, type Worker, WorkerFailure } from "./worker.js";
 
 export interface ImportOptions extends ImportSelection {
   cwd: string;
@@ -20,6 +20,7 @@ export interface ImportOptions extends ImportSelection {
   price?: { input: number; output: number };
   confirm: (plan: Plan) => Promise<boolean>;
   report?: (p: Progress) => void;
+  runBatch?: (kernel: Kernel, dispatched: () => number) => Promise<boolean>;
 }
 export interface Plan {
   root: string;
@@ -498,7 +499,7 @@ async function runImport(
           let batches = 0;
           while (store.pending(1).length) {
             signal.throwIfAborted();
-            requireValid(await kernel.run(signal));
+            requireValid(await (o.runBatch ? o.runBatch(kernel, () => counts.calls) : kernel.run(signal)));
             signal.throwIfAborted();
             cache.accepted();
             batches++;
@@ -592,7 +593,10 @@ async function runImport(
     } catch {}
     return { key, changed: true };
   } catch (error) {
-    update({ phase: signal.aborted ? "cancelled" : "failed" });
+    update({
+      phase: signal.aborted ? "cancelled" : "failed",
+      failure: !signal.aborted && error instanceof WorkerFailure ? error.code : undefined,
+    });
     throw error;
   }
 }
