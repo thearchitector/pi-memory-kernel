@@ -62,7 +62,7 @@ export async function authorize(ctx: Context, c: Config, signal: AbortSignal, in
   const scope = (current: Context) =>
     hash(
       JSON.stringify([
-        "pmk-consent/1",
+        "pmk-project-consent/1",
         identity,
         c.exclude,
         destination(current.model),
@@ -89,10 +89,10 @@ export async function authorize(ctx: Context, c: Config, signal: AbortSignal, in
       "Authorize Pi Memory Kernel for this project?",
       [
         `Directory: ${JSON.stringify(root)}`,
-        `Store searchable copies of visible session history and tool data in local, unencrypted SQLite under ${JSON.stringify(base)}. These may contain secrets.`,
+        `Store searchable copies of visible session history and tool data in local, unencrypted SQLite under ${JSON.stringify(base)}. These may contain secrets. Artifact references and their metadata may be stored and recalled, not followed.`,
         `Additional inference: ${JSON.stringify(`${worker.provider}/${worker.id}`)} receives excerpts and inferred records. Calls may incur charges or use subscription quota. Redaction is incomplete.`,
         `Recalled content goes to ${JSON.stringify(`${main.provider}/${main.id}`)}. PMK provides automatic recall and compaction. Approve only if no other extension owns compaction.`,
-        "Applies to future sessions here. Importing other sessions and documents requires separate confirmation. Decline to keep native Pi.",
+        "PMK indexes this session’s visible history. Approval also applies to future sessions here. Other sessions and documents require separate import confirmation. Decline to keep native Pi.",
       ].join("\n"),
       { signal },
     );
@@ -102,7 +102,7 @@ export async function authorize(ctx: Context, c: Config, signal: AbortSignal, in
     if (receipt(file, digest) !== digest) throw Error("unable to save permission");
   }
   if (!valid(ctx)) return;
-  // Different exclusion policies must not reopen less restrictive indexes.
-  const parent = join(base, "memory", hash(JSON.stringify([identity, c.exclude])));
+  // Never mix different normalization or exclusion policies in one immutable index.
+  const parent = join(base, "memory", hash(JSON.stringify(["pmk-index/1", identity, c.exclude])));
   return { parent, root, valid };
 }

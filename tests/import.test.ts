@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { fake } from "../bench/fake.js";
 import { config } from "../src/config.js";
@@ -51,7 +60,16 @@ async function fixture(t: TestContext) {
   const { identity } = await identify(cwd);
   const catalog = new Generations(parent, identity);
   t.after(() => catalog.close());
-  return { cwd, log, options, catalog, plans, progress };
+  return {
+    cwd,
+    log,
+    options,
+    catalog,
+    plans,
+    progress,
+    identity,
+    dir: join(parent, "projects", hash(identity)),
+  };
 }
 test("import deduplicates forks, masks edits and abandoned paths, labels old beliefs as historical, isolates families and preserves originals", async (t) => {
   const { cwd, log, options, catalog, plans } = await fixture(t);
@@ -80,7 +98,11 @@ test("import deduplicates forks, masks edits and abandoned paths, labels old bel
   assert.equal(catalog.active, first.key);
   assert.equal(plans[0].sessions, 2);
   assert.equal(plans[0].duplicates, 1);
-  assert.equal(plans[0].documents, 1);
+  assert.equal(plans[0].documents, 0);
+  const second = await bootstrap({ ...options, paths: ["AGENTS.md"] });
+  assert.ok(second.changed);
+  assert.equal(plans[1].documents, 1);
+  assert.equal(plans[1].sessions, 0);
   assert.equal(plans[0].estimatedUSD, 0);
   const library = catalog.open(options.audience)!;
   t.after(() => library.close());
@@ -107,14 +129,16 @@ test("import deduplicates forks, masks edits and abandoned paths, labels old bel
   assert.match(proj.recall, /historical snapshots/);
   assert.doesNotMatch(proj.summary, /quartz/);
   assert.equal((await bootstrap(options)).changed, false);
-  assert.equal(plans.length, 1);
+  assert.equal(plans.length, 2);
+  assert.equal(catalog.progress?.calls, 0);
+  assert.equal(catalog.progress?.reused, 0);
   assert.deepEqual(
     [a, b, doc].map((f) => hash(readFileSync(f, "utf8"))),
     before,
   );
 });
 test("import reconciles a visible correction within its own history, retaining both source receipts", async (t) => {
-  const { log, options, catalog } = await fixture(t);
+  const { cwd, log, options, catalog } = await fixture(t);
   const events = [msg("e0", null, "belief [delta]: Delta is reversible")];
   for (let i = 1; i < 128; i++) events.push(msg(`e${i}`, `e${i - 1}`, "ok", "toolResult"));
   events.push(msg("e128", "e127", "Delta control disproves reversibility", "toolResult"));
@@ -143,6 +167,14 @@ test("import reconciles a visible correction within its own history, retaining b
   assert.equal(retired.status, "contradicted");
   const [later, earlier] = library.history(retired.id);
   assert.equal(later.prior, earlier.rev);
+  writeFileSync(join(cwd, "notes.md"), "Independent notes");
+  await bootstrap({ ...options, paths: ["notes.md"] });
+  const updated = catalog.open(options.audience)!;
+  assert.deepEqual(
+    updated.history(retired.id).map((r) => r.rev),
+    [later.rev, earlier.rev],
+  );
+  updated.close();
   assert.deepEqual(
     [later, earlier].map((r) => library.origin(r.evidence[0].id)?.entry),
     ["e128", "e0"],
@@ -150,6 +182,7 @@ test("import reconciles a visible correction within its own history, retaining b
 });
 test("decline, worker interruption, resume, and cancellation at promotion never replace known-good memory", async (t) => {
   const { cwd, options, catalog, plans } = await fixture(t);
+  options.paths = ["README.md"];
   const doc = join(cwd, "README.md");
   writeFileSync(doc, "decision [old]: priorGeneration");
   const old = (await bootstrap(options)).key;
@@ -170,6 +203,7 @@ test("decline, worker interruption, resume, and cancellation at promotion never 
   await assert.rejects(bootstrap({ ...options, worker: broken }));
   assert.equal(catalog.active, old);
   assert.equal(catalog.progress?.phase, "failed");
+  assert.equal(catalog.progress?.calls, 2);
   const controller = new AbortController();
   const resumedCalls: string[] = [];
   await assert.rejects(
@@ -211,6 +245,7 @@ test("decline, worker interruption, resume, and cancellation at promotion never 
 });
 test("source drift after consent invalidates the plan and no provider request escapes", async (t) => {
   const { cwd, options, catalog } = await fixture(t);
+  options.paths = ["README.md"];
   const file = join(cwd, "README.md");
   writeFileSync(file, "prior");
   let calls = 0;
@@ -237,7 +272,7 @@ test("source drift after consent invalidates the plan and no provider request es
   assert.equal(catalog.active, null);
 });
 test("large import processes consequential activity in bounded chunks, with backpressure and archive-only receipts", async (t) => {
-  const { options, log, progress, catalog } = await fixture(t);
+  const { cwd, options, log, progress, catalog } = await fixture(t);
   const events = Array.from({ length: 5000 }, (_, n) =>
     msg(
       `e${n}`,
@@ -274,6 +309,762 @@ test("large import processes consequential activity in bounded chunks, with back
   const library = catalog.open(options.audience)!;
   assert.equal(library.stats().lag, 0);
   assert.ok(library.search({ query: "heartbeat", limit: 1 }).length);
-  assert.ok(library.records({ query: "scale", limit: 1 }).length);
+  const record = library.records({ query: "scale", limit: 1 })[0];
+  assert.ok(record);
   library.close();
+  writeFileSync(join(cwd, "summary.md"), "A separately imported summary.");
+  const paths = ["summary.md"];
+  const stop = new AbortController();
+  await assert.rejects(
+    bootstrap({
+      ...options,
+      paths,
+      signal: stop.signal,
+      report: (p) => {
+        if (p.phase === "extracting") setImmediate(() => stop.abort());
+      },
+    }),
+    { name: "AbortError" },
+  );
+  assert.equal(catalog.active, last.generation);
+  assert.equal(catalog.progress?.calls, 0);
+  await bootstrap({ ...options, paths });
+  assert.equal(catalog.progress?.calls, 1);
+  const combined = catalog.open(options.audience)!;
+  assert.equal(combined.stats().entries, 5002);
+  assert.equal(combined.stats().lag, 0);
+  assert.equal(combined.records({ ids: [record.id], limit: 1 })[0].rev, record.rev);
+  combined.close();
+});
+
+test("changed imports replay exact proposals, rebuilding record IDs but never guessing candidate revisions", async (t) => {
+  const { log, options, catalog } = await fixture(t);
+  const events = [msg("start", null, "lesson [reuse]: restore the bundle")];
+  for (let i = 1; i <= 128; i++) events.push(msg(`m${i}`, events.at(-1)!.id, `ordinary message ${i}`));
+  log("alpha", events);
+  await bootstrap(options);
+  const old = catalog.open(options.audience)!;
+  const prior = old.records({ limit: 1 })[0];
+  old.close();
+  const prompts: string[] = [];
+  options.worker = {
+    ...fake,
+    async complete(...args) {
+      prompts.push(args[0]);
+      return fake.complete(...args);
+    },
+  };
+  log("beta", [msg("new", null, "new project information")]);
+  await bootstrap(options);
+  assert.equal(catalog.progress?.reused, 1);
+  assert.equal(catalog.progress?.calls, 2);
+  assert.equal(prompts.length, 2);
+  const current = catalog.open(options.audience)!;
+  const rebuilt = current.records({ limit: 1 })[0];
+  assert.notEqual(rebuilt.id, prior.id);
+  assert.notEqual(rebuilt.rev, prior.rev);
+  assert.deepEqual(rebuilt.evidence, prior.evidence);
+  assert.ok(prompts[0].includes(rebuilt.rev));
+  assert.ok(!prompts[0].includes(prior.rev));
+  current.close();
+});
+
+test("only successful attempts enter the private cache; repair prompts, policy and provider are distinct", async (t) => {
+  const { log, options, catalog, dir } = await fixture(t);
+  log("alpha", [msg("a", null, "ordinaryPromptOnly")]);
+  let attempts = 0;
+  options.worker = {
+    ...fake,
+    async complete(...args) {
+      attempts++;
+      if (args[0].includes("ordinaryPromptOnly") && !args[0].startsWith("Invalid JSON"))
+        return "badAttemptOnly";
+      return fake.complete(...args);
+    },
+  };
+  await bootstrap(options);
+  assert.equal(attempts, 2);
+  const file = join(dir, "catalog.sqlite");
+  const db = new DatabaseSync(file, { readOnly: true });
+  t.after(() => db.close());
+  const size = () => db.prepare("SELECT count(*) n FROM extraction").get()!.n;
+  assert.equal(size(), 1);
+  const contents = readFileSync(file, "utf8");
+  assert.doesNotMatch(contents, /ordinaryPromptOnly|badAttemptOnly/);
+  log("beta", [msg("b", null, "project update")]);
+  await bootstrap(options);
+  assert.equal(attempts, 4); // first attempt still invalid; only the repair hits
+  assert.equal(catalog.progress?.reused, 1);
+  options.worker = { ...fake, name: "other/model" };
+  await bootstrap(options);
+  assert.equal(catalog.progress?.reused, 0);
+  assert.equal(catalog.progress?.calls, 2);
+  options.config = config({ exclude: ["ordinaryPromptOnly"] });
+  options.worker = {
+    ...options.worker,
+    async complete(...args) {
+      assert.doesNotMatch(args[0], /ordinaryPromptOnly/);
+      return fake.complete(...args);
+    },
+  };
+  await bootstrap(options);
+  assert.equal(catalog.progress?.reused, 0);
+  assert.equal(size(), 2);
+  options.worker = { ...options.worker, maxOutput: 3000 };
+  await bootstrap(options);
+  assert.equal(catalog.progress?.reused, 0);
+});
+
+test("an aborted worker that returns normally cannot populate the cache or promote", async (t) => {
+  const { log, options, catalog, dir } = await fixture(t);
+  log("alpha", [msg("a", null, "lesson [x]: neverPersistThisAnswer")]);
+  const controller = new AbortController();
+  await assert.rejects(
+    bootstrap({
+      ...options,
+      signal: controller.signal,
+      worker: {
+        ...fake,
+        async complete(...args) {
+          const raw = await fake.complete(...args);
+          controller.abort();
+          return raw;
+        },
+      },
+    }),
+  );
+  assert.equal(catalog.active, null);
+  assert.equal(catalog.progress?.calls, 1);
+  assert.doesNotMatch(readFileSync(join(dir, "catalog.sqlite"), "utf8"), /neverPersistThisAnswer/);
+  await bootstrap(options);
+  assert.equal(catalog.progress?.calls, 1);
+});
+
+test("writer exclusion covers consent and staging without blocking readers or corrupting progress", async (t) => {
+  const { cwd, options, catalog } = await fixture(t);
+  options.paths = ["README.md"];
+  const file = join(cwd, "README.md");
+  writeFileSync(file, "before");
+  const first = await bootstrap(options);
+  writeFileSync(file, "after");
+  const check = async () => {
+    const progress = catalog.progress;
+    await assert.rejects(bootstrap(options), /concurrent import/);
+    assert.deepEqual(catalog.progress, progress);
+    assert.equal(catalog.active, first.key);
+    const reader = catalog.open(options.audience)!;
+    assert.equal(reader.search({ query: "before", limit: 1 }).length, 1);
+    reader.close();
+  };
+  await bootstrap({
+    ...options,
+    confirm: async () => {
+      await check();
+      return true;
+    },
+    worker: {
+      ...fake,
+      async complete(...args) {
+        await check();
+        return fake.complete(...args);
+      },
+    },
+  });
+  assert.notEqual(catalog.active, first.key);
+});
+
+test("collection retains active, previous and pinned snapshots; reversion never mutates readers", async (t) => {
+  const { cwd, options, catalog, dir, identity } = await fixture(t);
+  options.paths = ["README.md"];
+  const doc = join(cwd, "README.md");
+  const next = async (body: string) => {
+    writeFileSync(doc, body);
+    return (await bootstrap(options)).key!;
+  };
+  const file = (k: string) => join(dir, `${k}.sqlite`);
+  const a = await next("firstSnapshot");
+  const other = new Generations(options.parent, identity);
+  const reader = other.open(options.audience)!;
+  other.close();
+  const b = await next("secondSnapshot");
+  assert.equal(await next("firstSnapshot"), a);
+  assert.equal(catalog.progress?.calls, 0);
+  assert.equal(await next("secondSnapshot"), b);
+  const sentinel = file(hash("unmanaged"));
+  writeFileSync(sentinel, "not a managed database");
+  writeFileSync(doc, "interruptedSnapshot");
+  await assert.rejects(
+    bootstrap({
+      ...options,
+      worker: {
+        ...fake,
+        async complete() {
+          throw Error("offline");
+        },
+      },
+    }),
+  );
+  const abandoned = file(catalog.progress!.generation!);
+  assert.ok(existsSync(abandoned));
+  const c = await next("thirdSnapshot");
+  assert.ok(!existsSync(abandoned));
+  assert.ok(existsSync(file(a)) && existsSync(file(b)) && existsSync(file(c)));
+  assert.equal(reader.search({ query: "firstSnapshot", limit: 1 }).length, 1);
+  reader.close();
+  assert.equal((await bootstrap(options)).changed, false);
+  for (const suffix of [".sqlite", ".sqlite-wal", ".sqlite-shm", ".pin"])
+    assert.ok(!existsSync(join(dir, a + suffix)));
+  assert.ok(existsSync(file(b)) && existsSync(file(c)));
+  await next("fourthSnapshot");
+  assert.ok(!existsSync(file(b)) && existsSync(file(c)));
+  assert.equal(readFileSync(sentinel, "utf8"), "not a managed database");
+});
+
+test("project receipts remap self and duplicate ancestor references; link-only changes rebuild metadata", async (t) => {
+  const { options, log, catalog } = await fixture(t);
+  const text = "lesson [cache]: keep this measurement";
+  const tool = msg("tool", null, text, "toolResult");
+  Object.assign(tool.message, {
+    toolName: "measure",
+    details: { pmkArtifacts: [{ artifact: "metric.log", relation: "produced" }] },
+  });
+  const parent = log("ancestor", [tool]);
+  const change = (artifact: string) => {
+    const registration = msg("registration", "tool", "registrationOnly", "toolResult");
+    Object.assign(registration.message, {
+      toolName: "pmk_link",
+      details: {
+        pmkLinks: [
+          {
+            artifact,
+            relation: "references",
+            via: "agent",
+            evidence: { id: "tool", part: 0, digest: hash(text) },
+          },
+        ],
+      },
+    });
+    log("descendant", [tool, registration], parent);
+  };
+  change("old.md");
+  await bootstrap(options);
+  change("new.md");
+  assert.ok((await bootstrap(options)).changed);
+  assert.equal(catalog.progress?.calls, 0);
+  assert.equal(catalog.progress?.reused, 1);
+  const reader = catalog.open(options.audience)!;
+  const hits = reader.artifacts({ limit: 10 });
+  assert.deepEqual(hits.map((h) => h.link.artifact).sort(), ["metric.log", "new.md"]);
+  assert.ok(hits.every((h) => reader.origin(h.link.evidence.id)?.entry === "tool"));
+  assert.equal(reader.search({ query: "registrationOnly", limit: 1 }).length, 0);
+  reader.close();
+  const related = catalog.open({ session: "descendant" })!;
+  assert.equal(related.artifacts({ limit: 10 }).length, 0);
+  related.close();
+});
+
+test("manifest imports only listed files across trees, deduplicates and leaves omitted memory intact", async (t) => {
+  const { cwd, options, plans, catalog, log } = await fixture(t);
+  mkdirSync(join(cwd, ".research", "run 1"), { recursive: true });
+  const manifest = ".research/curated list.txt";
+  const paths = Array.from({ length: 34 }, (_, i) => `.research/run 1/finding-${i}.custom`);
+  for (const [i, path] of paths.entries()) writeFileSync(join(cwd, path), `result: quartzFinding${i}`);
+  writeFileSync(join(cwd, ".research/run 1/other.py"), "unlistedMarker");
+  writeFileSync(join(cwd, "notes"), "result: simpleAmber");
+  const history = log("past", [msg("a", null, "lesson: archivedLime")]);
+  await bootstrap(options);
+  await bootstrap({ ...options, paths: [paths[0]] });
+  writeFileSync(history, "invalid");
+  const raw = `\uFEFFnotes\r\n\r\n${paths.join("\r\n")}\r\n./notes\r\n`;
+  writeFileSync(join(cwd, manifest), raw);
+  const prompts: string[] = [];
+  const run = () =>
+    bootstrap({
+      ...options,
+      manifest,
+      worker: {
+        ...fake,
+        async complete(...args) {
+          prompts.push(args[0]);
+          return fake.complete(...args);
+        },
+      },
+    });
+  assert.ok((await run()).changed);
+  const plan = plans.at(-1)!;
+  assert.equal(plan.manifest?.path, manifest);
+  assert.equal(plan.manifest?.digest, hash(raw));
+  assert.deepEqual(
+    [plan.sessions, plan.documents, plan.added, plan.unchanged, plan.duplicates],
+    [0, 35, 34, 1, 1],
+  );
+  assert.equal(prompts.length, 34);
+  assert.doesNotMatch(prompts.join(""), /unlistedMarker|archivedLime|curated list|quartzFinding0\b/);
+  assert.equal(readFileSync(join(cwd, manifest), "utf8"), raw);
+  assert.equal((await run()).changed, false);
+  assert.equal(prompts.length, 34);
+  rmSync(join(cwd, paths[0]));
+  writeFileSync(join(cwd, manifest), "notes\n");
+  writeFileSync(join(cwd, "notes"), "result: revisedAmber");
+  assert.ok((await run()).changed);
+  assert.equal(prompts.length, 35);
+  const db = catalog.open(options.audience)!;
+  t.after(() => db.close());
+  assert.equal(db.stats().entries, 36);
+  for (const query of ["archivedLime", "quartzFinding0", "revisedAmber"])
+    assert.equal(db.search({ query, limit: 1 }).length, 1);
+  for (const query of ["unlistedMarker", "simpleAmber"])
+    assert.equal(db.search({ query, limit: 1 }).length, 0);
+});
+
+test("manifest directories and globs match only paths and preserve explicit file checks", async (t) => {
+  const { cwd, options, plans, catalog } = await fixture(t);
+  const manifest = ".research/notes/list.txt";
+  const put = (path: string, body: string) => {
+    const file = join(cwd, ".research", path);
+    mkdirSync(join(file, ".."), { recursive: true });
+    writeFileSync(file, body);
+  };
+  put("notes/open", "result: nestedGold");
+  put("notes/deeper/plain.txt", "result: deeperJade");
+  put("notes/deeper/binary", "ignored\0binary");
+  put("notes/.hidden/file", "hiddenMarker");
+  put("notes/secret.txt", "credentialMarker");
+  put("notes/package/pyproject.toml", "nestedMarker");
+  put("notes/package/summary.txt", "nestedMarker");
+  put("experiments/0042/conclusion.md", "lesson: choiceTopaz");
+  put("experiments/0042/deep/conclusion.md", "wrongLevel");
+  put("experiments/0042/script.ts", "sourceMarker");
+  put("experiments/0043/score-1.csv", "result: limeScore");
+  put("experiments/0043/sub/score-3.csv", "result: violetScore");
+  put("experiments/0043/sub/score-4.csv", "wrongNumber");
+  put("lab notes/0043/failure.txt", "lesson: redGarnet");
+  put("lab notes/0043/wrong.txt", "failure.txt");
+  put("lab notes/0043/result.md", "lesson: blackOnyx");
+  put("lab notes/0043/.hidden/result.md", "hiddenMarker");
+  put("lab notes/0043/sub/result.md", "wrongLevel");
+  const raw = [
+    ".research/notes/",
+    ".research/notes/deeper",
+    ".research/experiments/*/conclusion.md",
+    ".research/experiments/**/score-[13].csv",
+    ".research/experiments/004?/conclusion.md",
+    ".research/lab notes/[0-9]*/failure.txt",
+    ".research/lab notes/*/result.md",
+    ".research/notes/open",
+  ].join("\n");
+  put("notes/list.txt", raw);
+  const prompts: string[] = [];
+  const run = () =>
+    bootstrap({
+      ...options,
+      manifest,
+      worker: {
+        ...fake,
+        async complete(...args) {
+          prompts.push(args[0]);
+          return fake.complete(...args);
+        },
+      },
+    });
+  await run();
+  const plan = plans.at(-1)!;
+  assert.equal(plan.documents, 7);
+  assert.ok(plan.duplicates >= 2);
+  assert.equal(prompts.length, 7);
+  for (const term of [
+    "nestedGold",
+    "deeperJade",
+    "choiceTopaz",
+    "limeScore",
+    "violetScore",
+    "redGarnet",
+    "blackOnyx",
+  ])
+    assert.ok(
+      prompts.some((prompt) => prompt.includes(term)),
+      term,
+    );
+  assert.doesNotMatch(
+    prompts.join(""),
+    /nestedMarker|sourceMarker|wrongLevel|wrongNumber|wrong.txt|credentialMarker|hiddenMarker|list.txt/,
+  );
+  assert.equal((await run()).changed, false);
+  put("experiments/0050/conclusion.md", "result: newSapphire");
+  await run();
+  assert.equal(prompts.length, 8);
+  assert.match(prompts.at(-1)!, /newSapphire/);
+  const prior = catalog.active;
+  put("notes/list.txt", ".research/notes\n.research/notes/deeper/binary");
+  await assert.rejects(run(), /manifest line 2/);
+  assert.equal(catalog.active, prior);
+});
+
+test("manifest expansion is rechecked after approval and before activation", async (t) => {
+  const { cwd, options, catalog } = await fixture(t);
+  const manifest = "import-list";
+  writeFileSync(join(cwd, manifest), "*.md\n");
+  writeFileSync(join(cwd, "one.md"), "result: firstRuby");
+  const added = join(cwd, "two.md");
+  let calls = 0;
+  const worker = {
+    ...fake,
+    async complete(...args: Parameters<typeof fake.complete>) {
+      calls++;
+      assert.doesNotMatch(args[0], /secondRuby/);
+      return fake.complete(...args);
+    },
+  };
+  const change = () => writeFileSync(added, "result: secondRuby");
+  await assert.rejects(
+    bootstrap({
+      ...options,
+      manifest,
+      worker,
+      confirm: async () => {
+        change();
+        return true;
+      },
+    }),
+  );
+  assert.equal(calls, 0);
+  rmSync(added);
+  await assert.rejects(
+    bootstrap({
+      ...options,
+      manifest,
+      worker,
+      report: (p) => {
+        if (p.phase === "validating") change();
+      },
+    }),
+  );
+  assert.equal(calls, 1);
+  assert.equal(catalog.active, null);
+  writeFileSync(join(cwd, manifest), "*.nomatch\n");
+  assert.equal((await bootstrap({ ...options, manifest, worker })).changed, false);
+  assert.equal(calls, 1);
+});
+
+test("invalid manifests fail closed without consulting history or invoking a worker", async (t) => {
+  const { cwd, options, catalog, log } = await fixture(t);
+  log("past", [msg("m", null, "result: historyOnly")]);
+  await bootstrap(options);
+  const prior = catalog.active;
+  mkdirSync(join(cwd, "data"));
+  writeFileSync(join(cwd, "data/entry"), "plain text");
+  writeFileSync(join(cwd, "invalid"), "binary\0marker");
+  writeFileSync(join(cwd, "data/raw"), '{"type":"session"}\n');
+  symlinkSync("entry", join(cwd, "data/alias"));
+  const manifest = "list.txt";
+  const file = join(cwd, manifest);
+  let calls = 0;
+  const run = (extra: Partial<ImportOptions> = {}) =>
+    bootstrap({
+      ...options,
+      manifest,
+      ...extra,
+      confirm: async () => {
+        calls++;
+        return true;
+      },
+      worker: {
+        ...fake,
+        async complete(...args) {
+          calls++;
+          return fake.complete(...args);
+        },
+      },
+    });
+  for (const body of [
+    "",
+    "\n",
+    "list.txt",
+    "./list.txt",
+    "data/entry/",
+    "data/../*",
+    "data/*/../entry",
+    "data/**/../entry",
+    "data/**/**",
+    "/tmp/*.txt",
+    "data/*.{md,txt}",
+    "data/[bad",
+    "grep:data:.*",
+    "data/entry\n../outside",
+    "data/entry\nmissing",
+    "/tmp/other",
+    "--manifest data/entry",
+    "data/alias",
+    "invalid",
+    "data/raw",
+    "data/secret.txt",
+    "data/entry\n".repeat(25001),
+    Buffer.alloc(1024 * 1024 + 1, 65),
+  ]) {
+    writeFileSync(file, body);
+    await assert.rejects(run());
+  }
+  writeFileSync(file, "data/entry");
+  await assert.rejects(run({ agentDir: join(cwd, "data") }));
+  await assert.rejects(run({ config: config({ exclude: ["entry"] }) }));
+  await assert.rejects(run({ paths: ["data/entry"] }));
+  symlinkSync("list.txt", join(cwd, "alias"));
+  await assert.rejects(run({ manifest: "alias" }));
+  assert.equal(calls, 0);
+  assert.equal(catalog.active, prior);
+});
+
+test("manifest and listed bytes bind consent and promotion, even on resume", async (t) => {
+  const { cwd, options, catalog } = await fixture(t);
+  const manifest = "list",
+    list = join(cwd, manifest),
+    source = join(cwd, "first");
+  writeFileSync(list, "first\n");
+  writeFileSync(source, "result: firstMarker");
+  writeFileSync(join(cwd, "second"), "result: secondMarker");
+  let calls = 0;
+  const worker = {
+    ...fake,
+    async complete(...args: Parameters<typeof fake.complete>) {
+      calls++;
+      assert.doesNotMatch(args[0], /secondMarker/);
+      return fake.complete(...args);
+    },
+  };
+  const run = (extra: Partial<ImportOptions>) => bootstrap({ ...options, worker, manifest, ...extra });
+  await assert.rejects(
+    run({
+      confirm: async () => {
+        writeFileSync(list, "second\n");
+        return true;
+      },
+    }),
+  );
+  writeFileSync(list, "first\n");
+  await assert.rejects(
+    run({
+      confirm: async () => {
+        writeFileSync(source, "result: changedFirst");
+        return true;
+      },
+    }),
+  );
+  assert.equal(calls, 0);
+  await assert.rejects(
+    run({
+      report: (p) => {
+        if (p.phase === "validating") writeFileSync(list, "first\n\n");
+      },
+    }),
+  );
+  assert.equal(catalog.active, null);
+  assert.equal(calls, 1);
+  writeFileSync(list, "first\n");
+  const controller = new AbortController();
+  await assert.rejects(
+    run({
+      signal: controller.signal,
+      confirm: async (p) => {
+        assert.ok(p.resume);
+        controller.abort();
+        return true;
+      },
+    }),
+    { name: "AbortError" },
+  );
+  assert.equal(catalog.active, null);
+  assert.ok((await run({})).changed);
+  assert.equal(calls, 1);
+});
+
+test("plain text is selected by content, including in mixed directories and on refresh", async (t) => {
+  const { cwd, options, plans, catalog } = await fixture(t);
+  const dir = join(cwd, "papers");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "draft.custom"), "result: measuredQuartz");
+  writeFileSync(join(dir, "run.py"), "print('exampleSapphire')");
+  writeFileSync(join(dir, "ledger"), "\uFEFFextensionlessAmber");
+  writeFileSync(join(dir, "readme.md"), "binaryMarker\0");
+  writeFileSync(join(dir, "broken"), Buffer.from([0xff]));
+  writeFileSync(join(dir, "copy"), '{"type":"session","id":"privateCopy"}\n');
+  const prompts: string[] = [];
+  const run = (...paths: string[]) =>
+    bootstrap({
+      ...options,
+      paths,
+      worker: {
+        ...fake,
+        async complete(...args) {
+          prompts.push(args[0]);
+          return fake.complete(...args);
+        },
+      },
+    });
+  await run("papers/draft.custom");
+  await run("papers");
+  const plan = plans.at(-1)!;
+  assert.deepEqual([plan.documents, plan.unchanged, plan.added, plan.skipped], [3, 1, 2, 3]);
+  assert.equal(prompts.length, 3);
+  for (const marker of ["measuredQuartz", "exampleSapphire", "extensionlessAmber"])
+    assert.ok(prompts.some((p) => p.includes(marker)));
+  assert.doesNotMatch(prompts.join(""), /binaryMarker|privateCopy/);
+  const prior = catalog.active;
+  await assert.rejects(run("papers/readme.md"));
+  assert.equal(catalog.active, prior);
+  assert.equal((await run("papers")).changed, false);
+  writeFileSync(join(dir, "broken"), "recoveredJade");
+  writeFileSync(join(dir, "run.py"), "notText\0");
+  await run("papers");
+  assert.equal(plans.at(-1)?.removed, 1);
+  assert.equal(prompts.length, 4);
+  assert.match(prompts.at(-1)!, /recoveredJade/);
+  const db = catalog.open(options.audience)!;
+  assert.equal(db.search({ query: "exampleSapphire", limit: 1 }).length, 0);
+  assert.equal(db.search({ query: "recoveredJade", limit: 1 }).length, 1);
+  db.close();
+});
+test("paths accumulate, refresh by scope and never read or infer unselected sources", async (t) => {
+  const { options, cwd, log, plans, catalog } = await fixture(t);
+  const research = join(cwd, ".research"),
+    docs = join(cwd, "lab notes");
+  mkdirSync(research);
+  mkdirSync(docs);
+  const evidence = join(research, "run.json"),
+    data = join(research, "measurements.jsonl"),
+    unrelated = join(docs, "summary.md");
+  writeFileSync(evidence, JSON.stringify({ experiment: "quartzFirst" }));
+  writeFileSync(data, '{"trial":"quartzSecond"}\n');
+  writeFileSync(unrelated, "decision [lime]: unrelatedLime");
+  const tool = msg("a", null, "result [teal]: archivedTeal", "toolResult");
+  Object.assign(tool.message, {
+    toolName: "measure",
+    details: { pmkArtifacts: [{ artifact: "urn:sample", relation: "reports" }] },
+  });
+  const history = log("past", [tool]);
+  const prompts: string[] = [];
+  options.worker = {
+    ...fake,
+    async complete(...args) {
+      prompts.push(args[0]);
+      return fake.complete(...args);
+    },
+  };
+  const run = async (...paths: string[]) => {
+    prompts.length = 0;
+    return bootstrap({ ...options, paths });
+  };
+  const examine = () => {
+    const db = catalog.open(options.audience)!;
+    t.after(() => db.close());
+    return db;
+  };
+  await run(".research", ".research/run.json");
+  assert.equal(plans.at(-1)?.added, 2);
+  assert.equal(prompts.length, 2);
+  assert.doesNotMatch(prompts.join(""), /archivedTeal|unrelatedLime/);
+  assert.equal((await run(".research/run.json")).changed, false);
+  await run("lab notes");
+  assert.equal(prompts.length, 1);
+  assert.doesNotMatch(prompts[0], /archivedTeal|quartz/);
+  const lime = examine().records({ query: "unrelatedLime", limit: 1 })[0];
+  writeFileSync(unrelated, Buffer.from([0xff])); // must not open this file again
+  await run();
+  assert.equal(prompts.length, 1);
+  assert.doesNotMatch(prompts[0], /unrelatedLime|quartz/);
+  const teal = examine().records({ query: "archivedTeal", limit: 1 })[0];
+  writeFileSync(history, "invalid"); // a document-only import must preserve the prior history
+  writeFileSync(evidence, JSON.stringify({ experiment: "quartzReplacement" }));
+  await run(".research");
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /quartzReplacement/);
+  assert.doesNotMatch(prompts[0], /quartzSecond|archivedTeal|unrelatedLime/);
+  assert.equal(plans.at(-1)?.unchanged, 1);
+  assert.equal(plans.at(-1)?.modified, 1);
+  const current = examine();
+  const hits = (q: string) => current.search({ query: q, limit: 8 }).length;
+  assert.equal(hits("quartzFirst"), 0);
+  assert.equal(hits("quartzReplacement"), 1);
+  assert.equal(hits("quartzSecond"), 1);
+  assert.equal(current.records({ ids: [lime.id], limit: 1 })[0].rev, lime.rev);
+  assert.equal(current.artifacts({ limit: 1 })[0].record?.rev, teal.rev);
+  const sibling = catalog.open({ session: "past" })!;
+  assert.equal(sibling.artifacts({ limit: 1 }).length, 0);
+  sibling.close();
+  rmSync(evidence);
+  rmSync(data);
+  const prior = catalog.active;
+  await bootstrap({
+    ...options,
+    paths: [".research"],
+    confirm: async (p) => {
+      assert.equal(p.removed, 2);
+      return false;
+    },
+  });
+  assert.equal(catalog.active, prior);
+  await run(".research");
+  assert.equal(prompts.length, 0);
+  assert.equal(plans.at(-1)?.removed, 2);
+  const final = examine();
+  assert.equal(final.search({ query: "quartzReplacement", limit: 1 }).length, 0);
+  assert.equal(final.stats().entries, 2);
+  assert.equal(final.stats().lag, 0);
+  assert.ok(final.records({ ids: [teal.id], limit: 1 }).length);
+  assert.ok(final.records({ ids: [lime.id], limit: 1 }).length);
+});
+test("multiple paths are atomic, survive interruption and never expose an unrelated hidden subtree", async (t) => {
+  const { cwd, options, catalog, plans } = await fixture(t);
+  mkdirSync(join(cwd, "docs", ".more"), { recursive: true });
+  writeFileSync(join(cwd, "docs", ".more", "log.txt"), "result: keepHiddenCopy");
+  writeFileSync(join(cwd, "docs", "one.md"), "result: newScopeOne");
+  writeFileSync(join(cwd, "two.csv"), "result: newScopeTwo");
+  const base = await bootstrap({ ...options, paths: ["docs/.more"] });
+  const paths = ["two.csv", "docs", "docs/one.md"];
+  let n = 0;
+  await assert.rejects(
+    bootstrap({
+      ...options,
+      paths,
+      worker: {
+        ...fake,
+        async complete(...args) {
+          assert.doesNotMatch(args[0], /keepHiddenCopy/);
+          if (++n === 2) throw Error("interrupted");
+          return fake.complete(...args);
+        },
+      },
+    }),
+  );
+  assert.equal(catalog.active, base.key);
+  assert.equal(plans.at(-1)?.documents, 2);
+  assert.equal(plans.at(-1)?.removed, 0);
+  await bootstrap({ ...options, paths });
+  assert.ok(plans.at(-1)?.resume);
+  assert.equal(catalog.progress?.calls, 1);
+  const db = catalog.open(options.audience)!;
+  assert.equal(db.stats().entries, 3);
+  for (const word of ["newScopeOne", "newScopeTwo", "keepHiddenCopy"])
+    assert.equal(db.search({ query: word, limit: 2 }).length, 1);
+  db.close();
+});
+test("cache bounds, integrity checks and policy replacement apply per project", async (t) => {
+  const { catalog, dir } = await fixture(t);
+  catalog.lock();
+  const cache = catalog.results(hash("one"));
+  const proposal = '{"version":1,"ops":[{"op":"ARCHIVE_ONLY","cite":[0]}]}';
+  for (let n = 0; n <= 1024; n++) cache.put(hash(String(n)), proposal);
+  assert.equal(cache.get(hash("0")), undefined);
+  assert.equal(cache.get(hash("1")), proposal);
+  cache.put(hash("large"), "x".repeat(32001));
+  assert.equal(cache.get(hash("large")), undefined);
+  const db = new DatabaseSync(join(dir, "catalog.sqlite"));
+  try {
+    db.prepare("UPDATE extraction SET answer='broken' WHERE k=?").run(hash("1"));
+  } finally {
+    db.close();
+  }
+  assert.equal(cache.get(hash("1")), undefined);
+  assert.equal(cache.get(hash("2")), proposal);
+  catalog.results(hash("two"));
+  assert.equal(cache.get(hash("2")), undefined);
 });

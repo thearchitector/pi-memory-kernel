@@ -118,16 +118,18 @@ function harness(t: TestContext) {
     aborted: () => aborted,
   };
 }
-test("exact surface, argument refusal, blocking confirmation, cancellable import, health and project paging", async (t) => {
+test("exact surface, explicit document scope, blocking confirmation, cancellable import, health and project paging", async (t) => {
   const { ctx, cwd, pi, tools, commands, events, notices } = harness(t);
   pmk(pi as ExtensionAPI);
-  assert.deepEqual(Object.keys(tools), ["pmk_recall"]);
+  assert.deepEqual(Object.keys(tools).sort(), ["pmk_link", "pmk_recall"]);
   assert.deepEqual(Object.keys(commands).sort(), ["pmk:import", "pmk:status"]);
   await events.session_start({}, ctx);
   t.after(() => events.session_shutdown());
   writeFileSync(join(cwd, "README.md"), "lesson [import]: Basalt score 10.77 in limited regime");
-  await commands["pmk:import"]("full", ctx);
-  assert.match(notices.at(-1)!, /no arguments/);
+  await commands["pmk:import"]("", ctx);
+  assert.match(notices.at(-1)!, /No eligible historical sessions/);
+  await commands["pmk:import"]("../outside.md", ctx);
+  assert.match(notices.at(-1)!, /project-relative paths/);
   let unblock!: () => void;
   const ready = new Promise<void>((r) => {
     unblock = r;
@@ -139,20 +141,33 @@ test("exact surface, argument refusal, blocking confirmation, cancellable import
   };
   ctx.ui.confirm = async (_title: string, body: string, { signal }: { signal: AbortSignal }) => {
     assert.match(body, /estimated USD/);
+    assert.match(body, /Paths: "README.md"/);
     unblock();
     return new Promise<boolean>((r) => signal.addEventListener("abort", () => r(false)));
   };
-  const promise = commands["pmk:import"]("", ctx);
+  const promise = commands["pmk:import"]("README.md", ctx);
   await ready;
   assert.equal(events.input({}, ctx).action, "handled");
   assert.equal(events.session_before_tree().cancel, true);
+  assert.match(
+    (
+      await tools.pmk_link(
+        "id",
+        { artifact: "ref", relation: "supports", evidenceIds: ["x"] },
+        null,
+        null,
+        ctx,
+      )
+    ).content[0].text,
+    /not registered/,
+  );
   await commands["pmk:status"]("", ctx);
   assert.equal(JSON.parse(notices.at(-1)!).import.phase, "awaiting confirmation");
   key("\x1b");
   await promise;
   assert.equal(events.input({}, ctx), undefined);
   ctx.ui.confirm = async () => true;
-  await commands["pmk:import"]("", ctx);
+  await commands["pmk:import"]('"README.md"', ctx);
   await commands["pmk:status"]("", ctx);
   assert.equal(JSON.parse(notices.at(-1)!).import.phase, "active");
   assert.doesNotMatch(notices.at(-1)!, /Basalt/);
@@ -163,6 +178,39 @@ test("exact surface, argument refusal, blocking confirmation, cancellable import
   await events.session_shutdown();
   await events.session_start({}, ctx);
   assert.match((await call({ scope: "project", query: "Basalt" })).content[0].text, /10\.77/);
+});
+test("manifest command shows a bounded review prompt and imports only on user approval", async (t) => {
+  const { ctx, cwd, pi, tools, commands, events, notices } = harness(t);
+  pmk(pi as ExtensionAPI);
+  await events.session_start({}, ctx);
+  t.after(() => events.session_shutdown());
+  writeFileSync(join(cwd, "curated list"), "entry one\nentry one\n");
+  writeFileSync(join(cwd, "entry one"), "lesson: curatedBaltic");
+  let prompts = 0;
+  ctx.ui.confirm = async (_: string, body: string) => {
+    prompts++;
+    assert.match(body, /Manifest: "curated list" · 1 distinct file/);
+    assert.match(body, /SHA-256: [a-f0-9]{64}/);
+    assert.match(body, /estimated USD/);
+    assert.doesNotMatch(body, /entry one|curatedBaltic/);
+    return prompts === 2;
+  };
+  await commands["pmk:import"]("--manifest", ctx);
+  assert.match(notices.at(-1)!, /--manifest/);
+  writeFileSync(join(cwd, "bad list"), "entry one\n\nmissingFile\n");
+  await commands["pmk:import"]('--manifest "bad list"', ctx);
+  assert.match(notices.at(-1)!, /manifest line 3/);
+  assert.doesNotMatch(notices.at(-1)!, /missingFile/);
+  const run = () => commands["pmk:import"]('--manifest "curated list"', ctx);
+  await run();
+  assert.match(notices.at(-1)!, /Cancelled/);
+  await run();
+  assert.match(notices.at(-1)!, /activated/);
+  await run();
+  assert.match(notices.at(-1)!, /Already current/);
+  assert.equal(prompts, 2);
+  const result = await tools.pmk_recall("q", { scope: "project", query: "curatedBaltic" }, null, null, ctx);
+  assert.match(result.content[0].text, /curatedBaltic/);
 });
 test("candidate crash reconciliation against actual persisted boundary and summary; repeated context, smaller window, edit omission", async (t) => {
   const { ctx, pi, add, entries, compact, aborted } = harness(t);
@@ -327,6 +375,18 @@ test("decline or no UI means no store, reads, extraction, injection, compaction 
     await events.session_start({}, ctx);
     await events.turn_end({ entries: [] }, ctx);
     assert.equal(events.context_with_system({ messages: [] }, ctx), undefined);
+    assert.match(
+      (
+        await tools.pmk_link(
+          "id",
+          { artifact: "none", relation: "supports", evidenceIds: ["s"] },
+          null,
+          null,
+          ctx,
+        )
+      ).content[0].text,
+      /not registered/,
+    );
     assert.equal(await events.session_before_compact(compact(), ctx), undefined);
     await commands["pmk:import"]("", ctx);
     await commands["pmk:status"]("", ctx);

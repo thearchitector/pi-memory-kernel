@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { type ArtifactReceipt, cues, evidenceId, identity } from "./artifacts.js";
 import type { Config } from "./config.js";
 import type { MemoryStore, Piece, RecordVersion } from "./contract.js";
 import { descriptor, type Projection, project, ref, terms } from "./projection.js";
@@ -10,11 +11,9 @@ export const lookup = z.strictObject({
   query: z.string().max(256).default(""),
   scope: z.enum(["session", "project"]).default("session"),
   afterEntryId: idSchema.optional(),
-  evidenceIds: z
-    .array(z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}(#[0-9]{1,6})?$/))
-    .min(1)
-    .max(8)
-    .optional(),
+  evidenceIds: z.array(evidenceId).min(1).max(8).optional(),
+  artifact: identity.optional(),
+  includeArtifacts: z.boolean().default(false),
   recordIds: z.array(idSchema).min(1).max(8).optional(),
   includeHistorical: z.boolean().default(false),
   limit: z.int().min(1).max(20).default(5),
@@ -29,8 +28,16 @@ export interface Item {
   topics?: string[];
   evidence?: string[];
   revision?: string;
+  artifacts?: (ArtifactReceipt & { linkId: string; registeredAt: string; superseded: boolean })[];
   origin?: import("./source.js").Origin;
 }
+// A mechanical acknowledgement is still searchable evidence. Only skip
+// whole, short tool results, not a fragment of a substantive response.
+export const mechanical = (p: Piece) =>
+  (p.role === "toolResult" || p.role === "past:toolResult") &&
+  p.part === 0 &&
+  p.text.length <= 64 &&
+  /^(?:ok|done|heartbeat|\d+%|\.*)$/i.test(p.text.trim());
 export function signalNeeded(parts: Piece[], threshold: number) {
   return (
     parts.length >= 128 ||
@@ -72,11 +79,17 @@ export class Kernel {
   private turn = 0;
   private focus = "";
   private recent = new Set<string>();
+  private matches: string[] = [];
+  private artifactFocus(text: string) {
+    const keys = cues(text);
+    return [...new Set([...this.db.artifactKeys(keys), ...(this.library?.artifactKeys(keys) ?? [])])];
+  }
   private inflight?: Promise<boolean>;
   private stop = new AbortController();
   private library?: MemoryStore;
   attach(library?: MemoryStore) {
     this.library = library;
+    this.focus = "";
     this.reset();
   }
   constructor(
@@ -92,6 +105,7 @@ export class Kernel {
   abort() {
     this.focus = "";
     this.recent.clear();
+    this.matches = [];
     this.stop.abort();
     this.stop = new AbortController();
     this.reset();
@@ -100,14 +114,14 @@ export class Kernel {
     this.abort();
     await this.inflight?.catch(() => {});
   }
-  run(signal?: AbortSignal, force = true): Promise<boolean> {
+  run(signal?: AbortSignal, force = true, repair = true): Promise<boolean> {
     if (this.inflight) return this.inflight;
     const sig = AbortSignal.any([
       this.stop.signal,
       AbortSignal.timeout(this.cfg.workerTimeoutMs),
       ...(signal ? [signal] : []),
     ]);
-    this.inflight = this.extract(sig, force).finally(() => {
+    this.inflight = this.extract(sig, force, repair).finally(() => {
       this.inflight = undefined;
     });
     return this.inflight;
@@ -115,7 +129,7 @@ export class Kernel {
   async drain() {
     while (await this.run()) {}
   }
-  private async extract(signal: AbortSignal, force: boolean) {
+  private async extract(signal: AbortSignal, force: boolean, repair: boolean) {
     const db = this.db,
       c = this.cfg,
       m = this.metrics,
@@ -126,17 +140,14 @@ export class Kernel {
       if (!lane) throw Error("unscoped import");
       const end = pending.findIndex((p) => db.origin(p.id)?.session !== lane);
       if (end >= 0) parts = pending.slice(0, end);
-      // Only clearly mechanical receipts can bypass semantic admission.
-      const mechanical = (p: Piece) =>
-        p.role === "past:toolResult" && /^(?:ok|done|heartbeat|\s*\d+%|\.*|\s*)$/i.test(p.text.trim());
-      if (mechanical(parts[0])) {
-        const first = parts.findIndex((p) => !mechanical(p));
-        if (first >= 0) parts = parts.slice(0, first);
-        signal.throwIfAborted();
-        const j = db.begin(parts, "archive-only/1");
-        db.apply(j, parts, []);
-        return true;
-      }
+    }
+    if (parts.length && mechanical(parts[0])) {
+      const first = parts.findIndex((p) => !mechanical(p));
+      if (first >= 0) parts = parts.slice(0, first);
+      signal.throwIfAborted();
+      const j = db.begin(parts, "archive-only/1");
+      db.apply(j, parts, []);
+      return true;
     }
     if (!parts.length || (!force && !signalNeeded(parts, c.observeAfterTokens))) return false;
     const start = performance.now(),
@@ -175,7 +186,7 @@ export class Kernel {
           records = validate(raw, b, j);
           break;
         } catch {
-          if (attempt) throw Error("invalid transaction");
+          if (attempt || !repair) throw Error("invalid transaction");
           m.retries++;
         }
       }
@@ -189,7 +200,13 @@ export class Kernel {
     } catch {
       db.fail(j);
       m.failed++;
-      throw Error(signal.aborted ? "worker aborted" : "worker transaction failed");
+      throw Error(
+        signal.aborted
+          ? signal.reason?.name === "TimeoutError"
+            ? "worker timeout"
+            : "worker aborted"
+          : "worker transaction failed",
+      );
     } finally {
       m.workerMs += performance.now() - start;
     }
@@ -198,10 +215,17 @@ export class Kernel {
     this.turn++;
     const items = this.db.focus(),
       now = descriptor(items, this.db.records({ frontier: true, limit: 3 }));
+    const matches = this.artifactFocus(
+      items
+        .slice(0, 2)
+        .map((p) => p.text)
+        .join(" "),
+    );
     const words = new Set(terms(this.focus)),
       next = terms(now);
     if (
       !this.focus ||
+      JSON.stringify(matches) !== JSON.stringify(this.matches) ||
       items[0]?.role === "user" ||
       now.split(" ", 1)[0] !== this.focus.split(" ", 1)[0] ||
       next.filter((w) => words.has(w)).length < next.length / 2 ||
@@ -211,22 +235,34 @@ export class Kernel {
       this.focus = now;
       this.reset();
     }
+    this.matches = matches;
     this.recent = new Set(items.slice(0, 2).map((p) => p.id));
   }
   project(budget = this.cfg.managedMaxTokens, focus?: string, hasSummary = true) {
     const start = performance.now(),
       m = this.metrics,
       c = this.cfg;
-    if (focus === undefined && !this.focus)
-      this.focus = descriptor(this.db.focus(), this.db.records({ frontier: true, limit: 3 }));
+    if (focus === undefined && !this.focus) {
+      const items = this.db.focus();
+      this.focus = descriptor(items, this.db.records({ frontier: true, limit: 3 }));
+      this.matches = this.artifactFocus(
+        items
+          .slice(0, 2)
+          .map((p) => p.text)
+          .join(" "),
+      );
+    }
     const q = short(focus ?? this.focus, 1024);
-    const key = [this.db.generation, this.db.policy, budget, hasSummary, hash(q)].join(":");
+    const key = [this.db.generation, this.db.policy, budget, hasSummary, focus === undefined, hash(q)].join(
+      ":",
+    );
     if (this.cache?.key === key && this.cache.expires > this.turn && this.cache.value.used <= budget) {
       m.hits++;
       m.reuseMs += performance.now() - start;
       return this.cache.value;
     }
-    const value = project(this.db, c, budget, q, this.recent, hasSummary, this.library);
+    const matches = focus === undefined ? this.matches : this.artifactFocus(q);
+    const value = project(this.db, c, budget, q, this.recent, hasSummary, this.library, matches);
     this.reset();
     m.refreshes++;
     m.lastFocus = hash(q).slice(0, 12);
@@ -259,6 +295,8 @@ export class Kernel {
       cursor: offset,
       recordIds,
       evidenceIds,
+      artifact,
+      includeArtifacts,
       afterEntryId,
       includeHistorical: historical,
       scope,
@@ -287,7 +325,21 @@ export class Kernel {
     let rows: Item[] = [];
     let mixed = false;
     if (afterEntryId && recordIds) throw Error("evidence window only");
-    if (evidenceIds?.some((x) => x.includes("#"))) {
+    if (artifact || includeArtifacts || query === "@artifacts") {
+      if (afterEntryId || (query && query !== "@artifacts")) throw Error("use exact link filters");
+      rows = db
+        .artifacts({ ...opts, artifacts: artifact ? [artifact] : undefined, recordIds, evidenceIds })
+        .map((hit) => {
+          const { id, part, digest } = hit.link.evidence;
+          const p = db.evidence(id, part, digest);
+          if (!p) throw Error("missing link evidence");
+          const item = hit.record ? fact(hit.record) : raw(p);
+          return {
+            ...item,
+            artifacts: [{ ...hit.link, linkId: hit.id, registeredAt: hit.entry, superseded: hit.superseded }],
+          };
+        });
+    } else if (evidenceIds?.some((x) => x.includes("#"))) {
       if (afterEntryId || !evidenceIds.every((x) => x.includes("#")))
         throw Error("use fully qualified references");
       rows = evidenceIds
@@ -299,6 +351,7 @@ export class Kernel {
         .slice(offset);
     } else if (evidenceIds) rows = db.search({ ...opts, query: "", ids: evidenceIds, afterEntryId }).map(raw);
     else if (afterEntryId) rows = db.search({ ...opts, afterEntryId }).map(raw);
+    else if (query === "@recent") rows = db.recent(limit + 1, offset).map(raw);
     else if (query === "@checkpoints")
       rows = db.boundaries(limit + 1, offset).map((id) => ({ id, text: "compaction boundary" }));
     else if (recordIds)
@@ -329,8 +382,13 @@ export class Kernel {
     const items: Item[] = [];
     let cursor = offset;
     for (const row of rows) {
-      if (items.length === limit || cost(JSON.stringify([...items, row])) > 12000) break;
-      items.push(row);
+      if (items.length === limit) break;
+      if (cost(JSON.stringify([...items, row])) > 12000) {
+        if (items.length) break;
+        // Guarantee progress even for heavily escaped text plus a long locator.
+        items.push({ ...row, text: `${short(row.text, 512)} […]` });
+        if (cost(JSON.stringify(items)) > 12000) throw Error("oversized reference");
+      } else items.push(row);
       cursor += row.revision && mixed ? STREAM : 1;
     }
     return {

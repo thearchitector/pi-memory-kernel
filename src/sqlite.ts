@@ -1,6 +1,7 @@
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import { type ArtifactHit, type ArtifactSearch, fingerprint } from "./artifacts.js";
 import type { Checkpoint, Job, MemoryStore, Piece, RecordVersion, Search } from "./contract.js";
-import { hash, type Source, split } from "./source.js";
+import { hash, type Origin, type Source, split } from "./source.js";
 
 const schema = `
 CREATE TABLE state(session TEXT PRIMARY KEY,generation INTEGER NOT NULL);
@@ -23,7 +24,38 @@ CREATE TABLE edge(v INTEGER REFERENCES version,r TEXT,PRIMARY KEY(v,r));CREATE I
 CREATE TABLE topic(v INTEGER REFERENCES version,t TEXT,PRIMARY KEY(v,t));CREATE INDEX labels ON topic(t,v);
 CREATE TABLE pin(id TEXT REFERENCES source,r TEXT,enabled INTEGER,PRIMARY KEY(id,r));
 CREATE TABLE checkpoint(k TEXT PRIMARY KEY,leaf TEXT REFERENCES source,kept TEXT REFERENCES source,summary TEXT,confirmed TEXT REFERENCES source);
-PRAGMA user_version=1;`;
+CREATE INDEX confirmed ON checkpoint(confirmed);
+CREATE TABLE origins(id TEXT PRIMARY KEY REFERENCES source,session TEXT,entry TEXT,family TEXT,fileHash TEXT,rootEvent TEXT,data TEXT);
+CREATE INDEX families ON origins(family);
+CREATE TABLE citation(v INTEGER REFERENCES version,pid INTEGER REFERENCES piece,PRIMARY KEY(v,pid));
+CREATE INDEX cited ON citation(pid,v);
+CREATE TABLE artifact(
+  key TEXT PRIMARY KEY,entry TEXT NOT NULL REFERENCES source,pid INTEGER NOT NULL REFERENCES piece,
+  name TEXT NOT NULL,fingerprint TEXT NOT NULL,rev TEXT,prior TEXT REFERENCES artifact(key),data TEXT NOT NULL);
+CREATE INDEX artifactName ON artifact(name);
+CREATE INDEX artifactSource ON artifact(pid);
+CREATE INDEX artifactEntry ON artifact(entry);
+CREATE INDEX artifactPrevious ON artifact(prior);
+CREATE INDEX artifactHash ON artifact(fingerprint);`;
+
+// Create the full schema only in an empty database, inside the caller's transaction.
+export function ensureSchema(db: DatabaseSync, ddl?: string) {
+  const version = db.prepare("PRAGMA user_version").get()?.user_version;
+  const app = db.prepare("PRAGMA application_id").get()?.application_id;
+  const pmk = 0x504d4b; // ASCII "PMK"
+  if (app === pmk && version === 1) return false;
+  if (!ddl || app !== 0 || version !== 0 || db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get())
+    throw Error("unsupported database schema");
+  db.exec(ddl);
+  db.exec(`PRAGMA application_id=${pmk};PRAGMA user_version=1`);
+  return true;
+}
+// Both ends must be visible, including the registration itself. Project
+// readers' path and live views already hide the reader's imported family.
+const visibleLinks = `artifact b JOIN path x ON x.id=b.entry JOIN live l ON b.pid=l.pid`;
+const activeLink = `NOT EXISTS (SELECT 1 FROM edits WHERE target=b.entry)`;
+const replaced = `EXISTS(SELECT 1 FROM artifact newer JOIN path z ON z.id=newer.entry
+  WHERE newer.prior=b.key AND NOT EXISTS(SELECT 1 FROM edits WHERE target=newer.entry))`;
 const cols = "l.n pos,p.id,p.part,p.body text,p.digest,l.role";
 const valid = "v.status NOT IN ('superseded','contradicted','stale','resolved')";
 const read = (r: Record<string, unknown>): RecordVersion => JSON.parse(String(r.data));
@@ -52,11 +84,13 @@ export class SqliteStore implements MemoryStore {
     file: string,
     readonly session: string,
     reader?: Reader,
+    private readonly onClose?: () => void,
   ) {
     this.db = new DatabaseSync(file, { allowExtension: false, readOnly: !!reader });
     try {
       this.db.exec("PRAGMA temp_store=MEMORY");
       if (reader) {
+        ensureSchema(this.db);
         if (this.one("SELECT session FROM state")?.session !== session)
           throw Error("wrong project generation");
         this.db.exec(`CREATE TEMP TABLE hidden(family TEXT PRIMARY KEY);`);
@@ -77,25 +111,14 @@ export class SqliteStore implements MemoryStore {
         return;
       }
       this.db.exec(
-        "PRAGMA foreign_keys=ON;PRAGMA busy_timeout=500;PRAGMA locking_mode=EXCLUSIVE;PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA cache_size=-8192;",
+        "PRAGMA foreign_keys=ON;PRAGMA busy_timeout=500;PRAGMA locking_mode=EXCLUSIVE;PRAGMA synchronous=FULL;PRAGMA cache_size=-8192;",
       );
       this.db.exec("BEGIN IMMEDIATE");
-      const version = this.one("PRAGMA user_version").user_version;
-      if (!version) {
-        this.db.exec(schema);
-        this.run("INSERT INTO state VALUES(?,0)", session);
-      }
-      if (version > 4) throw Error("unsupported database version");
-      if (version < 2)
-        this.db.exec("CREATE INDEX IF NOT EXISTS confirmed ON checkpoint(confirmed);PRAGMA user_version=2;");
-      if (version < 3)
-        this.db.exec(`CREATE TABLE IF NOT EXISTS origins(id TEXT PRIMARY KEY REFERENCES source,session TEXT,entry TEXT,family TEXT,fileHash TEXT,rootEvent TEXT,data TEXT);
-      CREATE INDEX IF NOT EXISTS families ON origins(family);PRAGMA user_version=3;`);
-      if (version < 4) this.db.exec("PRAGMA user_version=4;");
+      if (ensureSchema(this.db, schema)) this.run("INSERT INTO state VALUES(?,0)", session);
       if (this.one("SELECT session FROM state")?.session !== session) throw Error("wrong scope");
       this.bump();
       this.db.exec(
-        "UPDATE job SET status='retry' WHERE status='running'; UPDATE job SET attempt=0 WHERE status IN ('failed','retry') AND attempt>=3;COMMIT",
+        "UPDATE job SET status='retry' WHERE status='running'; UPDATE job SET attempt=0 WHERE status IN ('failed','retry') AND attempt>=3;COMMIT;PRAGMA journal_mode=WAL;",
       );
     } catch (e) {
       this.db.close();
@@ -141,12 +164,67 @@ export class SqliteStore implements MemoryStore {
       this.nested = false;
     }
   }
-  origin(id: string): import("./source.js").Origin | undefined {
+  origin(id: string): Origin | undefined {
     const row = this.one("SELECT data FROM origins JOIN path USING(id) WHERE id=?", id);
     return row ? JSON.parse(row.data) : undefined;
   }
   hasSource(id: string) {
     return !!this.one("SELECT 1 FROM source WHERE id=?", id);
+  }
+  // Copy only whole, independent import lanes. Preserve record and revision IDs;
+  // rebind each job to this generation's positions using the ordinary commit checks.
+  *retain(previous: SqliteStore, keep: (origin: Origin) => boolean) {
+    let parentId: string | null = null,
+      count = 0,
+      scanned = 0;
+    for (const row of previous
+      .stmt(`SELECT s.id,s.time,s.role,o.data FROM path x
+      JOIN source s ON s.id=x.id JOIN origins o ON s.id=o.id ORDER BY x.pos`)
+      .iterate()) {
+      if (++scanned % 64 === 0) yield;
+      const origin: Origin = JSON.parse(String(row.data));
+      if (!keep(origin)) continue;
+      const id = String(row.id);
+      const parts = previous.all("SELECT body,digest FROM piece WHERE id=? ORDER BY part", id);
+      if (parts.some((p) => hash(p.body) !== p.digest)) throw Error("invalid retained evidence");
+      const links: Source["links"] = [];
+      for (const r of previous.all("SELECT key,data,fingerprint FROM artifact WHERE entry=?", id)) {
+        const link = JSON.parse(r.data);
+        if (fingerprint(link) !== r.fingerprint) throw Error("invalid retained link");
+        links[Number(r.key.split("#")[1])] = link;
+      }
+      this.append({
+        id,
+        parentId,
+        origin,
+        role: String(row.role),
+        time: row.time == null ? undefined : String(row.time),
+        text: parts.map((p) => p.body).join(""),
+        links,
+      });
+      parentId = id;
+      count++;
+    }
+    let committed = Number(this.one("SELECT count(*) n FROM applied").n);
+    let processed = 0;
+    for (const row of previous
+      .stmt(`SELECT j.k,j.model,j.receipt,o.data FROM applied a
+      JOIN job j USING(k) JOIN origins o ON o.id=j.cutoff ORDER BY a.n`)
+      .iterate()) {
+      if (++processed % 8 === 0) yield;
+      if (!keep(JSON.parse(String(row.data)))) continue;
+      if (committed-- > 0) continue;
+      const receipt = JSON.parse(String(row.receipt));
+      const parts = this.pending(receipt.length);
+      if (JSON.stringify(parts.map((p) => [p.id, p.part, p.digest])) !== row.receipt)
+        throw Error("invalid retained job");
+      const job = this.begin(parts, String(row.model));
+      const changes = previous
+        .all("SELECT data FROM version WHERE k=? ORDER BY v", row.k)
+        .map((r) => ({ ...read(r), job: job.key }));
+      this.apply(job, parts, changes);
+    }
+    return { count, parentId };
   }
   validateImport(expected: number) {
     const n = this.one("SELECT count(*) n FROM origins").n;
@@ -160,6 +238,20 @@ export class SqliteStore implements MemoryStore {
     this.db.exec(
       "INSERT INTO raw(raw,rank) VALUES('integrity-check',1); INSERT INTO facts(facts,rank) VALUES('integrity-check',1)",
     );
+    for (const row of this.stmt(
+      "SELECT b.*,p.id,p.part,p.digest FROM artifact b JOIN piece p USING(pid)",
+    ).iterate()) {
+      const link = JSON.parse(String(row.data));
+      if (
+        fingerprint(link) !== row.fingerprint ||
+        row.name !== link.artifact ||
+        row.id !== link.evidence.id ||
+        row.part !== link.evidence.part ||
+        row.digest !== link.evidence.digest ||
+        this.origin(String(row.entry))?.family !== this.origin(String(row.id))?.family
+      )
+        throw Error("invalid artifact receipt");
+    }
     for (const row of this.stmt("SELECT digest,body FROM piece").iterate())
       if (hash(String(row.body)) !== row.digest) throw Error("digest mismatch");
     for (const row of this.stmt(
@@ -191,6 +283,7 @@ export class SqliteStore implements MemoryStore {
   close() {
     this.sql.clear();
     this.db.close();
+    this.onClose?.();
   }
   get leaf(): string | null {
     return this.one("SELECT id FROM path ORDER BY pos DESC LIMIT 1")?.id ?? null;
@@ -214,7 +307,17 @@ export class SqliteStore implements MemoryStore {
   }
   append(s: Source) {
     this.batch(() => {
-      const digest = hash(JSON.stringify([s.parentId, s.role, s.text, s.target, s.checkpoint, s.origin]));
+      const digest = hash(
+        JSON.stringify([
+          s.parentId,
+          s.role,
+          s.text,
+          s.target,
+          s.checkpoint,
+          s.origin,
+          ...(s.links?.length ? [s.links] : []),
+        ]),
+      );
       const existing = this.one("SELECT digest FROM source WHERE id=?", s.id);
       if (existing && existing.digest !== digest) throw Error("immutable source conflict");
       if (existing && this.one("SELECT 1 FROM path WHERE id=?", s.id)) return;
@@ -256,7 +359,8 @@ export class SqliteStore implements MemoryStore {
         }
       }
       this.activate(s.id, s.role, s.target);
-      if (s.role === "user" || s.target) this.policy++;
+      if (s.role === "user" || s.target || s.links?.length) this.policy++;
+      if (!existing && s.links?.length) this.storeLinks(s);
       if (s.target) {
         this.bump();
         this.db.exec(
@@ -278,6 +382,116 @@ export class SqliteStore implements MemoryStore {
           this.run("UPDATE checkpoint SET confirmed=? WHERE k=?", s.id, cp.k);
       }
     });
+  }
+  private storeLinks(s: Source) {
+    for (const [slot, link] of (s.links ?? []).entries()) {
+      if (!link) continue;
+      const ref = link.evidence;
+      const p = this.one(
+        "SELECT p.pid,p.body FROM piece p JOIN live l USING(pid) WHERE p.id=? AND p.part=? AND p.digest=?",
+        ref.id,
+        ref.part,
+        ref.digest,
+      );
+      if (
+        !p ||
+        hash(p.body) !== ref.digest ||
+        /\[(?:excluded|redacted)\]/.test(p.body) ||
+        (link.via === "tool") !== (s.id === ref.id)
+      )
+        continue;
+      if (s.origin && this.origin(ref.id)?.family !== s.origin.family) continue;
+      const key = fingerprint(link);
+      if (this.artifacts({ fingerprint: key, limit: 1 }).length) continue;
+      if (link.supersedes) {
+        const old = this.artifacts({ id: link.supersedes, limit: 1 })[0]?.link;
+        if (
+          !old ||
+          old.via !== "agent" ||
+          old.target?.id !== link.target?.id ||
+          old.target?.rev !== link.target?.rev ||
+          old.evidence.id !== ref.id ||
+          old.evidence.part !== ref.part
+        )
+          continue;
+      }
+      // Original revision identifiers are provenance, not regenerated IDs.
+      // Imported copies resolve via the remapped source instead.
+      this.run(
+        "INSERT INTO artifact VALUES(?,?,?,?,?,?,?,?)",
+        `${s.id}#${slot}`,
+        s.id,
+        p.pid,
+        link.artifact,
+        key,
+        s.origin ? null : (link.target?.rev ?? null),
+        link.supersedes ?? null,
+        JSON.stringify(link),
+      );
+    }
+  }
+  artifactKeys(cues: string[]) {
+    if (!cues.length || !this.one("SELECT 1 FROM artifact LIMIT 1")) return [];
+    const hits = this.all(
+      `SELECT DISTINCT b.name FROM ${visibleLinks} WHERE b.name IN (SELECT value FROM json_each(?))
+      AND ${activeLink} AND NOT ${replaced} ORDER BY b.name LIMIT 8`,
+      JSON.stringify(cues.slice(0, 50)),
+    );
+    return hits.map((r) => String(r.name)).sort();
+  }
+  artifacts(o: ArtifactSearch): ArtifactHit[] {
+    const args: SQLInputValue[] = [];
+    const filters = [activeLink];
+    if (o.artifacts) {
+      filters.push("b.name IN (SELECT value FROM json_each(?))");
+      args.push(JSON.stringify(o.artifacts));
+    }
+    if (o.id) {
+      filters.push("b.key=?");
+      args.push(o.id);
+    }
+    if (o.fingerprint) {
+      filters.push("b.fingerprint=?");
+      args.push(o.fingerprint);
+    }
+    if (o.recordIds) {
+      filters.push("v.r IN (SELECT value FROM json_each(?))");
+      args.push(JSON.stringify(o.recordIds));
+    }
+    if (o.evidenceIds) {
+      filters.push("EXISTS(SELECT 1 FROM json_each(?) WHERE value=p.id OR value=p.id||'#'||p.part)");
+      args.push(JSON.stringify(o.evidenceIds));
+    }
+    if (!o.historical) {
+      filters.push(`NOT ${replaced}`);
+      // A retired record-specific association is not evidence for its successor.
+      // In a fork with regenerated IDs only the original source pointer survives.
+      filters.push(
+        "b.rev IS NULL OR v.v IS NOT NULL OR NOT EXISTS(SELECT 1 FROM version old JOIN applied USING(k) WHERE old.rev=b.rev)",
+      );
+    }
+    const rows = this.all(
+      `SELECT b.entry,b.key,b.data metadata,v.data,v.v<>h.v retired,${replaced} replaced
+      FROM ${visibleLinks} JOIN piece p ON p.pid=b.pid
+      LEFT JOIN citation c ON c.pid=b.pid AND EXISTS(
+        SELECT 1 FROM version v JOIN ${o.historical ? "applied USING(k)" : "head USING(v)"} WHERE v.v=c.v AND (b.rev IS NULL OR (v.rev=b.rev AND v.r=json_extract(b.data,'$.target.id'))) ${o.historical ? "" : `AND ${valid}`})
+      LEFT JOIN version v ON v.v=c.v LEFT JOIN head h ON h.r=v.r
+      WHERE ${filters.map((f) => `(${f})`).join(" AND ")} ORDER BY x.pos DESC,b.key,c.v DESC LIMIT ? OFFSET ?`,
+      ...args,
+      bound(o.limit),
+      o.offset ?? 0,
+    );
+    return rows.map((row) => ({
+      id: row.key,
+      entry: row.entry,
+      link: JSON.parse(row.metadata),
+      superseded: !!row.replaced,
+      record: row.data
+        ? row.retired
+          ? { ...read(row), status: "superseded" as const }
+          : read(row)
+        : undefined,
+    }));
   }
   select(id: string | null) {
     this.batch(() => {
@@ -321,14 +535,19 @@ export class SqliteStore implements MemoryStore {
       bound(limit),
     ).map(checked);
   }
+  recent(limit: number, offset: number) {
+    return this.all(
+      `SELECT ${cols} FROM live l JOIN piece p USING(pid) ORDER BY l.n DESC LIMIT ? OFFSET ?`,
+      bound(limit),
+      offset,
+    ).map(checked);
+  }
   focus(): Piece[] {
-    return this.all(`SELECT ${cols} FROM live l JOIN piece p USING(pid) ORDER BY n DESC LIMIT 5`)
-      .concat(
-        this.all(
-          `SELECT ${cols} FROM live l JOIN piece p USING(pid) WHERE l.role='user' ORDER BY n DESC LIMIT 1`,
-        ),
-      )
-      .map(checked);
+    return this.recent(5, 0).concat(
+      this.all(
+        `SELECT ${cols} FROM live l JOIN piece p USING(pid) WHERE l.role='user' ORDER BY n DESC LIMIT 1`,
+      ).map(checked),
+    );
   }
   anchors(limit: number, offset = 0): Piece[] {
     return this.all(
@@ -336,6 +555,20 @@ export class SqliteStore implements MemoryStore {
       bound(limit),
       offset,
     ).map(checked);
+  }
+  anchorRuns(limit: number) {
+    // Only consecutive identical single-piece sources. Keep each original in @anchors.
+    return this.all(
+      `WITH users AS (
+      SELECT ${cols},CASE WHEN NOT EXISTS(SELECT 1 FROM piece more WHERE more.id=p.id AND more.part=1) THEN p.digest END whole
+      FROM live l JOIN piece p USING(pid) WHERE l.role='user' AND p.part=0
+    ), boundaries AS (
+      SELECT *,CASE WHEN whole=lag(whole) OVER(ORDER BY pos) THEN 0 ELSE 1 END boundary FROM users
+    ), grouped AS (
+      SELECT *,sum(boundary) OVER(ORDER BY pos) run FROM boundaries
+    ) SELECT max(pos) pos,id,part,text,digest,role,count(*) repeats FROM grouped GROUP BY run ORDER BY pos DESC LIMIT ?`,
+      bound(limit),
+    ).map((row) => ({ ...checked(row), repeats: Number(row.repeats) }));
   }
   evidence(id: string, part = 0, digest?: string): Piece | undefined {
     const p = this.one(
@@ -536,6 +769,13 @@ export class SqliteStore implements MemoryStore {
           r.status,
         ).lastInsertRowid;
         this.run("INSERT INTO facts(rowid,body) VALUES(?,?)", v, body);
+        for (const ref of r.evidence)
+          this.run(
+            "INSERT OR IGNORE INTO citation SELECT ?,pid FROM piece WHERE id=? AND part=?",
+            v,
+            ref.id,
+            ref.part,
+          );
         for (const t of r.topics) this.run("INSERT INTO topic VALUES(?,?)", v, t);
         for (const dep of r.deps) {
           if (!this.one("SELECT 1 FROM head WHERE r=?", dep)) throw Error("unknown dependency");

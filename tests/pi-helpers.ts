@@ -121,7 +121,7 @@ export async function fixture(
         sessionManager,
         sessionStartEvent,
         model: faux.getModel(),
-        tools: ["read", "pmk_recall"],
+        tools: ["read", "pmk_recall", "pmk_link"],
       });
       assert.deepEqual(result.extensionsResult.errors, []);
       return { ...result, services, diagnostics: services.diagnostics };

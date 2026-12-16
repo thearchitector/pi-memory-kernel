@@ -4,7 +4,7 @@ import { link, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type TestContext, test } from "node:test";
-import { discover, identify, readDocument } from "../src/discovery.js";
+import { discover, identify, parseImport, readDocument } from "../src/discovery.js";
 
 const signal = new AbortController().signal;
 async function setup(t: TestContext) {
@@ -124,48 +124,87 @@ test("malformed, unsupported, oversized and linked session sources fail closed",
   assert.equal(result.skipped, bad.length + 4);
 });
 
-test("only named root files and documentation/artifact trees, with identical read policy", async (t) => {
-  const { root, storage, put } = await setup(t);
+test("bare discovery ignores the entire project, paths select only explicit files and trees", async (t) => {
+  const { root, storage, put, session } = await setup(t);
+  await session("past");
   const text = `${"a".repeat(32767)}🌍`;
   const docs = [
-    ".pi/SYSTEM.md",
+    ".research/notes.md",
+    ".research/readings.json",
+    ".research/data.jsonl",
+    ".research/table.csv",
+    ".research/notes/grid.tsv",
+    ".research/protocol.yaml",
+    ".research/observations",
+    ".research/paper.tex",
+    ".research/config.ts",
+    ".research/data.bin",
     "AGENTS.md",
-    "README",
-    "artifacts/results.csv",
-    "docs/overview.txt",
-    "docs/adr/01.rst",
-    "knowledge/design.md",
-    "ledger.tsv",
+    "odd folder/design.rst",
   ].sort();
   for (const path of docs) await put(join(root, path), text);
-  const bad = [
-    "src/file.md",
-    "private.md",
-    "test/exports/README.md",
-    "local-notes.md",
-    "docs/credentials.md",
-    "random.md",
-    "scratch/docs/readme.md",
-    "sub/adr/01.rst",
-    "docs/.env.md",
-    "docs/.pi/SYSTEM.md",
-    ".pi/other.md",
-    "docs/vendor/x.md",
-    "docs/fixtures/x.md",
-    "docs/exports/x.md",
-    "artifacts/all.csv",
-    "docs/package/README.md",
-    "knowledge/app/docs/other.md",
-  ];
-  for (const path of bad) await put(join(root, path), "not docs");
-  await put(join(root, "docs/package/package.json"), "{}");
-  await put(join(root, "knowledge/app/pyproject.toml"), "");
-  await put(join(root, "package.json"), "{}");
-  assert.deepEqual((await discover(root, storage, "active", signal)).documents, docs);
-  for (const path of docs) assert.equal(await readDocument(root, path, signal), text);
-  for (const path of bad) await assert.rejects(readDocument(root, path, signal), path);
-  await put(join(root, "docs/go.mod"), "");
-  await assert.rejects(readDocument(root, "docs/overview.txt", signal));
+  for (const path of [
+    "README.md",
+    "docs/overview.md",
+    ".research/.hidden/notes.md",
+    ".research/.env",
+    ".research/settings.json",
+    ".research/node_modules/output.md",
+    ".research/secret.txt",
+    ".research/nested/README.md",
+  ])
+    await put(join(root, path), "not selected");
+  await put(join(root, ".research/nested/package.json"), "{}");
+  const bare = await discover(root, storage, "live", signal);
+  assert.deepEqual(bare.documents, []);
+  assert.equal(bare.sessions.length, 1);
+  const { paths } = parseImport(`./.research/ AGENTS.md '.research/notes.md' "odd folder" AGENTS.md`);
+  const selected = await discover(root, storage, "live", signal, paths);
+  assert.deepEqual(selected.sessions, []);
+  assert.deepEqual(selected.documents, docs);
+  for (const path of docs) assert.equal(await readDocument(root, path, signal, paths), text);
+  await assert.rejects(readDocument(root, "README.md", signal, paths));
+  await assert.rejects(readDocument(root, ".research/.hidden/notes.md", signal, paths));
+  assert.deepEqual((await discover(root, storage, "live", signal, [".research/.hidden"])).documents, [
+    ".research/.hidden/notes.md",
+  ]);
+  await put(join(root, ".research/go.mod"), "");
+  await assert.rejects(readDocument(root, ".research/notes.md", signal, paths));
+});
+test("invalid paths do not broaden selection or turn into a session import", async (t) => {
+  const { root, storage, put } = await setup(t);
+  assert.deepEqual(parseImport(" "), { paths: [] });
+  assert.deepEqual(parseImport('--manifest "my list.txt"'), { manifest: "my list.txt" });
+  for (const arg of [
+    ".",
+    "..",
+    "/tmp",
+    "*.txt",
+    "--all",
+    "docs/../tmp",
+    "docs//other",
+    "''",
+    '"unfinished',
+    '"a"b',
+    ".git",
+    ".ssh/id_rsa",
+    "a\\b",
+    "secrets.md",
+    "--manifest",
+    '--manifest ""',
+    "--manifest ../list",
+    "--manifest list extra",
+    "docs --manifest list",
+    "--manifest list/",
+    "--manifest --manifest",
+  ])
+    assert.throws(() => parseImport(arg), arg);
+  await put(join(root, "receipts/data.jsonl"), `${JSON.stringify({ type: "session", version: 3 })}\n`);
+  await assert.rejects(readDocument(root, "receipts/data.jsonl", signal));
+  await assert.rejects(discover(root, storage, "live", signal, ["missing"]));
+  await assert.rejects(
+    discover(root, storage, "live", signal, ["receipts"], { protectedDirs: [join(root, "receipts")] }),
+  );
 });
 
 test("no traversal, ambiguous paths, linked files/directories, or session storage as documents", async (t) => {
@@ -177,7 +216,11 @@ test("no traversal, ambiguous paths, linked files/directories, or session storag
   await link(other, join(root, "docs/hard.md"));
   await symlink(base, join(root, "docs/away"));
   const name = await put(join(root, "AGENTS.md"), "yes");
-  assert.deepEqual((await discover(root, storage, "active", signal)).documents, ["AGENTS.md"]);
+  assert.deepEqual((await discover(root, storage, "active", signal, ["AGENTS.md", "docs"])).documents, [
+    "AGENTS.md",
+  ]);
+  for (const path of ["docs/history", "docs/history/file.md", "docs/away", "docs/link.md", "docs/hard.md"])
+    await assert.rejects(discover(root, storage, "active", signal, [path]));
   await rm(name);
   await symlink(other, name);
   for (const path of [
@@ -194,12 +237,40 @@ test("no traversal, ambiguous paths, linked files/directories, or session storag
     await assert.rejects(readDocument(root, path, signal));
 });
 
+test("broad manifest selectors exclude their own list, hidden trees, nested projects, links and storage", async (t) => {
+  const { root, base, put } = await setup(t);
+  const storage = join(root, "select/history");
+  for (const path of [
+    "select/kept.md",
+    "select/child/kept.md",
+    "select/.hidden/other.md",
+    "select/history/other.md",
+    "select/agent/other.md",
+    "select/nested/other.md",
+  ])
+    await put(join(root, path), "text");
+  await put(join(root, "select/nested/package.json"), "{}");
+  const outside = await put(join(base, "outside.md"), "outside");
+  await symlink(outside, join(root, "select/alias.md"));
+  await symlink(base, join(root, "select/other"));
+  const manifest = "select/list.md";
+  for (const line of ["select", "select/", "select/**/*.md"]) {
+    await put(join(root, manifest), line);
+    const scope = await discover(root, storage, "active", signal, [], {
+      manifest,
+      protectedDirs: [join(root, "select/agent")],
+    });
+    assert.deepEqual(scope.documents, ["select/child/kept.md", "select/kept.md"], line);
+    assert.deepEqual(scope.sessions, []);
+  }
+});
+
 test("cancellation, binary and oversized files", async (t) => {
   const { root, storage, put } = await setup(t);
   await put(join(root, "docs/too-big.md"), Buffer.alloc(1024 * 1024 + 1));
   await put(join(root, "docs/invalid.md"), Buffer.from([0xff]));
   await put(join(root, "docs/binary.md"), "a\0b");
-  const result = await discover(root, storage, "active", signal);
+  const result = await discover(root, storage, "active", signal, ["docs"]);
   assert.deepEqual(result.documents, ["docs/binary.md", "docs/invalid.md"]);
   for (const path of ["too-big.md", "invalid.md", "binary.md"])
     await assert.rejects(readDocument(root, `docs/${path}`, signal));

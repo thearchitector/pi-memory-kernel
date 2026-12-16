@@ -1,24 +1,21 @@
-import { createHash } from "node:crypto";
-import { z } from "zod";
+import { type ArtifactReceipt, receipts } from "./artifacts.js";
 import type { Config } from "./config.js";
-export const idSchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/);
-export const hash = (s: string) => createHash("sha256").update(s).digest("hex");
-export const cost = (s: string) => Buffer.byteLength(s, "utf8");
-export const short = (s: string, n: number) =>
-  Array.from(s.slice(0, n))
-    .slice(0, n)
-    .join("")
-    .replace(/[\uD800-\uDBFF]$/u, "");
+import { clean, cost, hash, idSchema } from "./text.js";
+
+export { clean, cost, hash, idSchema, short } from "./text.js";
 export type Origin = {
   session: string;
   entry: string;
   family: string;
   path?: string;
+  bytes?: number;
   fileHash?: string;
   rootEvent?: string;
 };
 export type Source = {
   origin?: Origin;
+  // A masked import target leaves a null slot so subsequent correction IDs remain stable.
+  links?: (ArtifactReceipt | null)[];
   id: string;
   parentId: string | null;
   role: string;
@@ -34,7 +31,7 @@ function visible(content: any): string {
     .map((b) =>
       b.type === "text"
         ? b.text
-        : b.type === "toolCall" && b.name !== "pmk_recall"
+        : b.type === "toolCall" && b.name !== "pmk_recall" && b.name !== "pmk_link"
           ? JSON.stringify([b.name, b.arguments])
           : b.type === "image"
             ? "[image omitted]"
@@ -42,16 +39,6 @@ function visible(content: any): string {
     )
     .filter(Boolean)
     .join("\n");
-}
-export function clean(s: string, c: Config) {
-  if (c.exclude.some((t) => s.includes(t))) return "[excluded]";
-  return s
-    .replace(
-      /(?:Bearer\s+|sk-|gh[pousr]_|AKIA)[\w./+=-]{8,}|(?:api[_-]?key|password|token|secret)["']?\s*[:=]\s*["']?[^\s"',;]+/gi,
-      "[redacted]",
-    )
-    .replaceAll("\0", "\\0")
-    .toWellFormed();
 }
 export function toSource(e: any, c: Config): Source {
   const src: Source = {
@@ -69,12 +56,26 @@ export function toSource(e: any, c: Config): Source {
     m.toolName !== "pmk_recall" &&
     ["user", "assistant", "toolResult", "bashExecution"].includes(m.role)
   ) {
+    if (m.role === "toolResult" && m.toolName === "pmk_link") {
+      if (!m.isError) src.links = receipts(m.details, c);
+      return src;
+    }
     src.role = m.role;
     src.text = clean(
       (m.role === "bashExecution" ? `${m.command}\n${m.output}` : visible(m.content)) +
         (m.truncated || m.details?.truncation?.truncated ? "\n[truncated upstream]" : ""),
       c,
     );
+    if (
+      m.role === "toolResult" &&
+      !m.isError &&
+      src.text &&
+      m.details?.pmkArtifacts &&
+      !/\[(?:excluded|redacted)\]/.test(src.text)
+    ) {
+      const first = split(src.text).next().value;
+      if (first) src.links = receipts(m.details, c, { id: src.id, part: 0, digest: hash(first) }, m.toolName);
+    }
   } else if (e.type === "custom_message" && !String(e.customType).startsWith("pmk")) {
     src.role = "custom";
     src.text = clean(visible(e.content), c);

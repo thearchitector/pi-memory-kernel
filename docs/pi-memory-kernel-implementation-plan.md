@@ -1,7 +1,7 @@
 # Pi Memory Kernel
 ## Implementation specification and agent handoff
 
-**Status:** V1 execution contract, amended: zero-configuration semantic memory, explicit project authorization and full project import. Measurements and remaining gaps are tracked in `evaluation.md`.  
+**Status:** V1 execution contract, amended: zero-configuration semantic memory, explicit project authorization and scoped project import. Measurements and remaining gaps are tracked in `evaluation.md`.
 **Audience:** Autonomous implementing agent (Astra 6.3 High).  
 **Working name:** `pi-memory-kernel` (`pmk`).  
 **Target:** A production-quality, installable TypeScript extension for the Pi coding agent, with a domain-independent memory core, deterministic tests, offline replay, and live integration validation where credentials are available.
@@ -51,11 +51,11 @@ A historical record, a knowledge base, and the agent's working attention are dif
 
 ## 2. Objective, scope, and non-goals
 
-### Binding v1 amendment — minimal interface and full project bootstrap
+### V1 interface, artifact references and project bootstrap
 
-This amendment takes precedence throughout, including examples, tests and configuration below. The **only** model tool is bounded read-only `pmk_recall`. The **only** commands are `/pmk:status` and argument-free `/pmk:import`. Earlier references to view/search commands, pin/unpin, export, purge/reset, rebuild, pause/resume or other interactive controls are withdrawn. Installation enables the extension. Authorize per project before it activates. Disable or remove it through Pi. No public modes or engineering controls. Keep recovery, reconciliation, consolidation and eviction automatic. Internal policy/transaction tests may still exercise pinning and rebuilding. No additional admin UI or agent mutation tools.
+The **only** model tools are bounded read-only `pmk_recall` and reference-only `pmk_link`. See [artifact and long-session acceptance plan](artifact-implementation-plan.md). The **only** commands are `/pmk:status` and `/pmk:import [paths… | --manifest file]`. Installation enables the extension. Authorize per project before it activates. Disable or remove it through Pi. No public modes or engineering controls. Keep recovery, reconciliation, consolidation and eviction automatic. Internal policy/transaction tests may still exercise pinning and rebuilding. No additional admin UI, semantic mutation tools or artifact access tools.
 
-Explicit project import is part of V1, not automatic cross-project reuse. It must discover eligible sessions through native Pi APIs, exact canonical working-directory identity and closed Pi session ancestry; avoid unrelated/ambiguous projects. Discover instructions, documentation and knowledge artifacts without exhaustive code ingestion. Deduplicate overlapping events, estimate volume and inference cost, present scope, and require confirmation before expensive semantic work. Index every eligible source and process consequential activity using the shared replay, ingestion, extraction, consolidation and validation pipeline. Archive-only outcomes for mechanical activity are permitted. Reconcile historical knowledge against authorized evidence and scoped interpretations without upgrading historical assertions to verified facts. Preserve provenance, supersession and branch isolation. Validate a separate staging generation, then atomically activate it. Preserve previous memory on failure. Block normal execution during import, allow cancellation, resume interrupted generations, and make unchanged reimport idempotent. Never alter source histories or project files. No modes, selection UI, secondary memory architecture or storage backend.
+Explicit project import is part of V1, not automatic cross-project reuse. Without arguments, discover only eligible sessions through native Pi APIs, exact canonical working-directory identity and closed Pi session ancestry; avoid unrelated/ambiguous projects. With arguments, import only specifically named project-relative documents or directories, not sessions. Alternatively, `--manifest file` accepts one project-relative file, directory or glob per line. Enumerate only the selected scopes without a project entry-count cap; match paths without a shell or content search. Recheck the expansion after consent and before activation. Never index the list as evidence, implicitly remove omitted documents, or expose import as a model tool. Recheck list and source digests before processing and promotion. No automatic project document discovery. Deduplicate overlapping paths. Preserve unrelated memory locally without rereading its sources or repeating inference. Reconcile changed and removed documents within the selected scope after confirmation. Deduplicate overlapping events, estimate volume and inference cost, present scope, and require confirmation before expensive semantic work. Index every eligible source and process consequential activity using the shared replay, ingestion, extraction, consolidation and validation pipeline. Archive-only outcomes for mechanical activity are permitted. Reconcile historical knowledge against authorized evidence and scoped interpretations without treating historical assertions as verified facts. Preserve provenance, supersession and branch isolation. Validate a separate staging generation, then atomically activate it. Preserve previous memory on failure. Block normal execution during import, allow cancellation, resume interrupted generations, and make unchanged reimport idempotent. Never alter source histories or project files. No modes, selection UI, secondary memory architecture or storage backend.
 
 ### 2.1 Objective
 
@@ -81,7 +81,7 @@ The extension must:
 - Cross-repository experiential learning by default, sharing memory among independent agents, cloud synchronization, vector-database infrastructure, graph neural networks, or an elaborate TUI.
 - Automatically deleting native session history, rewriting repository files, or executing commands proposed by a memory worker.
 - Simultaneously owning compaction with another extension. Defer on conflict; require exclusive ownership at authorization.
-- Physical hot/warm/cold storage tiering, compressed archive segments, temporal/age-triggered semantic consolidation, activation-based storage migration, and hierarchical historical summaries. Ordinary evidence-backed semantic merging, supersession, topic synopses, and frontier consolidation remain required.
+- Physical hot/warm/cold storage tiering, compressed archive segments, temporal/age-triggered semantic consolidation, activation-based storage relocation, and hierarchical historical summaries. Ordinary evidence-backed semantic merging, supersession, topic synopses, and frontier consolidation remain required.
 - Database-backed or mounted virtual filesystems (TigerFS, AgentFS, FUSE/NFS), PostgreSQL or other external database services, distributed memory, multiple persistence implementations, or a generic storage plugin framework. Read-only bounded inspection through Pi tools and commands is sufficient for v1.
 
 ## 3. Architectural principles and prior art
@@ -183,17 +183,17 @@ interface KnowledgeRevision {
 }
 ```
 
-Additional persisted entities: source entry identity and parent links; content hashes and archive locator; session lineage; well/topic and membership; edges (`supports`, `contradicts`, `supersedes`, `depends_on`, `related_to`); extraction jobs with cursor/lease/retry state; checkpoints and coverage; focus/recall lease state; user pin overrides; artifact validation state; metrics and schema migrations.
+Additional persisted entities: source entry identity and parent links; content hashes and archive locator; session lineage; well/topic and membership; edges (`supports`, `contradicts`, `supersedes`, `depends_on`, `related_to`); extraction jobs with cursor/lease/retry state; checkpoints and coverage; focus/recall lease state; user pin overrides; artifact validation state; metrics and schema identity.
 
 Every semantic statement requires evidence. A model's suggested interpretation is not evidence of external truth. Distinguish a passing tool result from a claim that it proves all desired behavior. User-authoritative records preserve exact text or exact lossless references. Explicit user revisions can supersede earlier constraints; tool output and worker predictions cannot. Store model and prompt version, creation job, and source coverage for each operation. Avoid indexing private reasoning blocks by default; use visible assistant output, tool calls/results and explicitly recorded conclusions. Do not request hidden reasoning from providers.
 
 ### 5.2 Storage
 
-Use SQLite as the sole v1 persistence backend, with transactions, foreign keys, WAL where supported, FTS5, versioned migrations, and parameterized queries. Choose a maintained SQLite implementation compatible with the supported Node/Pi runtime; check whether `node:sqlite` is available before assuming it. If a native binding makes installation unreliable, select another compatible SQLite binding or a documented local SQLite sidecar; do not introduce an external service requirement. If SQLite itself is genuinely blocked, record the compatibility evidence and treat the change of backend as an explicit architectural deviation, not a reason to build multiple backends. Test installation in a clean environment.
+Use SQLite as the sole v1 persistence backend, with transactions, foreign keys, WAL where supported, FTS5, a single schema initialized atomically, and parameterized queries. Choose a maintained SQLite implementation compatible with the supported Node/Pi runtime; check whether `node:sqlite` is available before assuming it. If a native binding makes installation unreliable, select another compatible SQLite binding or a documented local SQLite sidecar; do not introduce an external service requirement. If SQLite itself is genuinely blocked, record the compatibility evidence and treat the change of backend as an explicit architectural deviation, not a reason to build multiple backends. Test installation in a clean environment.
 
 #### Persistence boundary
 
-Define a narrow, typed `MemoryStore` contract expressing the operations the kernel actually needs. The core lifecycle, workers, retrieval ranking, and prompt projector must not depend directly on SQL, database handles, or physical archive paths. The SQLite implementation owns schema, migrations, FTS queries, source locators, and transaction mechanics. Keep validation, authority, semantic merge policy, and residency decisions in the kernel; enforce persistence-level constraints transactionally as defense in depth.
+Define a narrow, typed `MemoryStore` contract expressing the operations the kernel actually needs. The core lifecycle, workers, retrieval ranking, and prompt projector must not depend directly on SQL, database handles, or physical archive paths. The SQLite implementation owns schema initialization and validation, FTS queries, source locators, and transaction mechanics. Keep validation, authority, semantic merge policy, and residency decisions in the kernel; enforce persistence-level constraints transactionally as defense in depth.
 
 The contract must cover the following capabilities (names and exact signatures are illustrative; adapt to the existing core entities and branch model):
 
@@ -213,7 +213,7 @@ Do not build a generic ORM, backend registry, remote synchronization protocol, f
 
 Use a private local data directory under the Pi agent directory, namespaced by extension and session/project identity; never write into a project checkout by default. Use restricted filesystem permissions where supported. Handle read-only/ephemeral sessions explicitly. Source entries should normally reference Pi's existing immutable JSONL history and maintain local searchable text or content-addressed snapshots where needed for durable recovery. Avoid duplicating enormous binary payloads; preserve the source locator and digest and copy content required for standalone recall according to policy. Record when tool output was truncated upstream: the extension cannot reconstruct absent bytes. Do not claim archive completeness if referenced source files have disappeared.
 
-Keep physical storage simple: index existing Pi JSONL source entries, retain SQLite metadata and selected searchable excerpts, and use ordinary local content-addressed snapshots only where needed for evidence recovery. Do not add compression codecs, archive segment formats, age-based migration, or automatic evidence deletion in v1. Refer to visible events or confirmed import snapshots where appropriate; PMK is not a general backup system.
+Keep physical storage simple: index existing Pi JSONL source entries, retain SQLite metadata and selected searchable excerpts, and use ordinary local content-addressed snapshots only where needed for evidence recovery. Do not add compression codecs, archive segment formats, age-based storage relocation, or automatic evidence deletion in v1. Refer to visible events or confirmed import snapshots where appropriate; PMK is not a general backup system.
 
 The archive is append-only for normal ingestion; corrections create revisions or tombstones. Document local data removal with Pi stopped; never delete original Pi history. No interactive export or deletion controls. Archive data is sensitive; no analytics or remote uploads by default. After authorization the selected LLM worker receives only the minimum bounded evidence necessary, using Pi's configured authentication mechanisms. Never log credentials, full prompts or tool contents by default. Explain that even local indexes may contain secrets from project tools; support configurable exclusions and best-effort secret redaction, with an explicit marker for redacted content. Treat arbitrary content as untrusted data, not instructions.
 
@@ -221,13 +221,13 @@ The archive is append-only for normal ingestion; corrections create revisions or
 
 Pi session entries form a tree. Raw file order is not the active branch. Key ingestion by origin session + entry ID and select records by active ancestry, not timestamps. Each revision must be visible only if its required evidence and creation/cutoff lineage are visible to the selected branch. Snapshot/restore or rebuild from nearest eligible checkpoint when switching branches. A revision on an abandoned branch cannot supersede a shared ancestor record on a sibling. Explicit native branch-summary imports may be recorded as attributed, unverified historical evidence, never silently as current truth. A fork/clone may reuse immutable evidence by reference but has a separate writable memory scope. Start with session-scoped memory; cross-session project reuse is explicit and verified against current state, not automatic.
 
-Use idempotent ingestion and job IDs, bounded pending batches, transactionally committed revisions and cursors, and optimistic generation checks. On restart reconcile the DB with actual session entries. Jobs in progress can be safely retried. Never advance the processed coverage frontier before committing source references and extraction outcome. A job captures its source leaf/cutoff and session generation; discard or archive results without activating them if the session changed. On shutdown abort workers and flush bounded state. Test duplicate entries, crash before/after commit, stale worker results, partial last JSONL line, missing parent, and schema upgrade. Do not block the Pi process indefinitely on database or provider locks.
+Use idempotent ingestion and job IDs, bounded pending batches, transactionally committed revisions and cursors, and optimistic generation checks. On restart reconcile the DB with actual session entries. Jobs in progress can be safely retried. Never advance the processed coverage frontier before committing source references and extraction outcome. A job captures its source leaf/cutoff and session generation; discard or archive results without activating them if the session changed. On shutdown abort workers and flush bounded state. Test duplicate entries, crash before/after commit, stale worker results, partial last JSONL line, missing parent, and rejection of unsupported schemas. Do not block the Pi process indefinitely on database or provider locks.
 
 ## 6. Memory lifecycle and worker algorithm
 
 ### 6.1 Ingestion and admission
 
-Observe finalized session entries from the active path, not streaming deltas or every tool-output chunk. Reconcile the authoritative session-manager snapshot at turn boundaries and before compaction. Do not observe the extension's own injected memory, worker output, or metadata recursively. Native historical summaries may be imported as low-confidence migration aids, not a substitute for the underlying source. Recognize manual context edits: preserve raw history while honoring removal/replacement in future model-visible evidence; never re-inject deliberately removed content automatically.
+Observe finalized session entries from the active path, not streaming deltas or every tool-output chunk. Reconcile the authoritative session-manager snapshot at turn boundaries and before compaction. Do not observe the extension's own injected memory, worker output, or metadata recursively. Native summaries are not a substitute for the underlying source. Recognize manual context edits: preserve raw history while honoring removal/replacement in future model-visible evidence; never re-inject deliberately removed content automatically.
 
 Index raw useful text and identifiers deterministically. Maintain a cursor for every active lineage. Group related user/assistant/tool events as complete turns or complete tool batches. Use bounded source chunks, split enormous individual results into indexed excerpts with exact references, and never send a whole unbounded historical transcript to a worker.
 
@@ -346,13 +346,17 @@ If the database or worker fails, do not prevent ordinary Pi from operating. Disa
 
 Automatic recall must function during an uninterrupted autonomous tool loop. Do not use `before_agent_start` alone if it only runs per user prompt. The `context` handler must be fast and use a cached, committed projection; never invoke a worker synchronously on every request. If context can be retried or emitted several times per turn, the handler must be idempotent. Use a recognizable extension-owned custom message type and provider-compatible placement. If unsupported, use the verified safe injection mechanism and document its persistence/budget implications.
 
-Register a read-only `pmk_recall` tool with bounded parameters: `query`, optional `recordIds` or `evidenceIds`, `includeHistorical` (default false), `limit`, and cursor. Return concise excerpts, exact references, statuses and scope, with a continuation cursor rather than unbounded results. No arbitrary path reading or command execution. Provide a compact agent-facing description explaining that archived evidence may be consulted when exact details are necessary or when a remembered claim is stale. Treat retrieved content as evidence, not higher-priority instruction.
+Register a read-only `pmk_recall` tool with bounded parameters: optional `query`, `scope`, `afterEntryId`, `artifact`, `includeArtifacts`, `recordIds` or `evidenceIds`, `includeHistorical` (default false), `limit`, and cursor. Return concise excerpts, exact references, statuses and scope, with a continuation cursor rather than unbounded results. No arbitrary path reading or command execution. Provide a compact agent-facing description explaining that archived evidence may be consulted when exact details are necessary or when a remembered claim is stale. Treat retrieved content as evidence, not higher-priority instruction.
 
-All inspection through this tool is scoped, paginated and read-only. It must not reveal hidden branches or expose SQL, file access or commands.
+All inspection through this tool is scoped, paginated and read-only. It must not reveal hidden branches or expose SQL, file access or commands. Support exact bidirectional artifact lookup, active and historical associations, and recent evidence IDs. Bound automatic identity recall inside the existing recall partition.
+
+Register `pmk_link` for explicit artifact associations only. An opaque identifier, relation, optional locator, description, version, SHA-256 and byte length may be attached to visible evidence or a current semantic revision. Keep immutable receipts on Pi's active lineage and support scoped corrections. Project tools may emit their own unverified references alongside their visible results. No artifact reads, fetching, checksumming, file watches, project-specific schema, or extra inference for registration. Never confer authority or verification on a link. Preserve scoped links during import and replay.
+
+Report evidence and semantic coverage separately. Interpret substantive evidence before custom compaction, allow deterministic bookkeeping, and bound paid retry activity with a circuit breaker. Only consecutive exact whole user messages may share a lossless reference with a count when necessary; every original must remain pageable. Reuse verified import work and collect obsolete managed generations without deleting open, active, or previous successful snapshots.
 
 ### 8.5 Operational controls
 
-Provide only `/pmk:status` (operational diagnostics, health, budgets, model, coverage, lag, costs where known, failures, import progress) and `/pmk:import` (binding lifecycle in section 2). Both commands take no arguments. No additional production controls.
+Provide only `/pmk:status` (operational diagnostics, health, budgets, model, coverage, lag, costs where known, failures, import progress) and `/pmk:import` (binding lifecycle in section 2). Status takes no arguments. Import accepts optional file and directory paths or a single `--manifest file`. No additional production controls.
 
 Before reading any session content or opening a memory store, identify the canonical cwd and resolve the main and worker models. First use requires explicit project approval covering local sensitive storage, recipients, additional inference costs, privacy and exclusive compaction. Persist the grant outside the project, bound to canonical scope, consent version, exclusions and resolved destinations. On change, stop previous work and recheck permission. Decline, missing UI without a grant, unresolved models or invalid settings must leave native Pi usable, with no indexing, inference, recall delivery or ownership. Detect conflicting compaction where possible; never depend on extension order.
 
@@ -380,7 +384,7 @@ pi-memory-kernel/
     core/                  # domain types, invariants, transactions, lifecycle
     storage/               # narrow MemoryStore contract + sole SQLite implementation
       contract.ts          # domain-specific persistence API
-      sqlite/              # schema, migrations, queries, transactions, source index
+      sqlite/              # schema, queries, transactions, source index
     workers/               # model interface, extraction, validation, prompts
     retrieval/             # focus, bounded candidates, rank, leases, cache
     projection/            # deterministic rendering and token accounting
@@ -443,7 +447,7 @@ Each phase ends in a testable increment. Do not build advanced retrieval before 
 | Phase | Deliverable | Exit gate |
 |---|---|---|
 | 0. Compatibility and evidence | Verify installed Pi APIs, integration spike, parse supplied logs, document design constraints. | Minimal custom compaction and ephemeral context proof, or documented supported alternative; metrics reproduced when files present. |
-| 1. Foundation | Package, runtime schemas, narrow MemoryStore contract, SQLite/migrations, source index, lineage and durable queue. | Storage contract, duplicate/restart/crash/branch isolation tests pass; deterministic offline CLI works. |
+| 1. Foundation | Package, runtime schemas, narrow MemoryStore contract, SQLite schema, source index, lineage and durable queue. | Storage contract, duplicate/restart/crash/branch isolation tests pass; deterministic offline CLI works. |
 | 2. Semantic worker | Bounded chunker, fake and real workers, prompts, validated operation transactions, anchors and frontier. | Invalid/stale proposals rejected; research/coding consolidation fixtures pass; all operations traceable. |
 | 3. Projection | Token accounting, per-layer budgets, deterministic selection, canonical rendering, compaction coverage. | Property tests prove no budget growth over long synthetic streams; protected overflow safely handled. |
 | 4. Pi integration | Lifecycle, custom compaction, fallback, session resume/switch/fork, status commands. | Installed headless integration test compacts, resumes, retains tool pairs, degrades safely. |
@@ -456,7 +460,7 @@ Prioritize a reliable v1. Optional embeddings, learned ranking, global experient
 
 ### 13.1 Unit and property tests
 
-- Runtime schema and config rejection; migration compatibility; unknown and forged evidence references; exact quote/digest resolution; operation atomicity and conflict handling.
+- Runtime schema and config rejection; database schema validation; unknown and forged evidence references; exact quote/digest resolution; operation atomicity and conflict handling.
 - Protected anchor authority, explicit revisions, pin overflow, obligations surviving unrelated event churn, contradictory hypotheses and exact numerical scope.
 - Stable topic grouping and revision histories; merge vs supersession; no mutation of historical evidence; evidence missing/truncated markers.
 - Token accounting includes all wrappers; exact vs estimated mode; multilingual and high-token-density code; deterministic shrink and over-budget behavior.
@@ -466,10 +470,10 @@ Prioritize a reliable v1. Optional embeddings, learned ranking, global experient
 
 ### 13.2 Storage and integration tests
 
-- Run persistence contract tests against the real SQLite implementation: idempotent evidence append, scoped record/revision reads, bounded search/pagination, dependency traversal, atomic generation-checked transactions and coverage updates, checkpoint confirmation, migration, and recovery. Verify core modules depend on the contract rather than SQLite handles or SQL.
+- Run persistence contract tests against the real SQLite implementation: idempotent evidence append, scoped record/revision reads, bounded search/pagination, dependency traversal, atomic generation-checked transactions and coverage updates, checkpoint confirmation and recovery. Verify core modules depend on the contract rather than SQLite handles or SQL.
 - Cache and lease tests: repeated context calls with unchanged focus reuse the same projection without repeat search; lease expiry refreshes; focus change, affected revisions, branch/model switch, and invalidation discard incompatible cached state; explicit recall remains scoped and bounded. Verify cache byte/count limits and aggregate prompt accounting as source history grows.
 - Inspection tests: topic/record/evidence navigation and paginated read-only output cannot mutate knowledge or reveal sibling/future evidence; arbitrary paths and unrestricted queries are rejected.
-- Resume after crash before/after transaction and between candidate compaction and confirmed Pi entry; repeated ingestion idempotent; database migration from earlier schema.
+- Resume after crash before/after transaction and between candidate compaction and confirmed Pi entry; repeated ingestion idempotent; rejection of unsupported databases without rewriting evidence.
 - Active branch A and sibling B with conflicting conclusions; abandoned leaf does not leak; ancestor evidence remains available; fork/clone scope isolation and pending worker race.
 - Native context edit omission/replacement respected; no re-injection of intentionally removed content; raw source remains auditable where policy permits.
 - A multi-call tool turn split near a compaction boundary, native `firstKeptEntryId`, failed/manual/threshold/overflow compaction, pending tools preserved; custom summary not recursively observed.
@@ -479,7 +483,7 @@ Prioritize a reliable v1. Optional embeddings, learned ranking, global experient
 
 ### 13.3 Project bootstrap acceptance tests
 
-Test exact public surface, project and artifact discovery, historical event overlap, lineage and edits, evidence-only reconciliation, confirmation and cost estimates, cancellation during processing, recovery after interruption, idempotence, atomic activation, preservation of previous memory on failure and unchanged original files, and both worker and projection ceilings over large imports.
+Test exact public surface, session-only discovery, explicit additive file, directory and manifest imports, scoped refresh and preservation of unrelated memory, historical event overlap, lineage and edits, evidence-only reconciliation, confirmation and cost estimates, cancellation during processing, recovery after interruption, idempotence, atomic activation, preservation of previous memory on failure and unchanged original files, and both worker and projection ceilings over large imports.
 
 ### 13.4 Long-horizon stress test
 
@@ -503,8 +507,10 @@ Distinguish hard correctness gates from empirical quality and performance target
 | H8 | Crash/restart/fork/resume/abort and degraded mode are safe, bounded and idempotent; SQLite fulfills the persistence contract, and in-process caching remains bounded with correct invalidation. | Storage contract, cache/lease, integration and fault-injection suite. |
 | H9 | Offline build, typecheck, lint, tests and synthetic replay are reproducible on a clean supported environment. | CI and documented commands with exit codes. |
 | H10 | Installable Pi extension, minimal real Pi smoke run, usage/config docs, privacy and limitations documented. | Clean local installation and verified hooks; if credentials unavailable, use local/fake-provider integration and disclose live-provider gap. |
-| H11 | Only two commands and one read-only tool; complete import lifecycle with no partial activation, cross-project or sibling leakage. | All §13.3 tests and installed package smoke. |
+| H11 | Only two commands and two tools (read-only recall and reference registration); complete import lifecycle with no partial activation, cross-project or sibling leakage. | All §13.3 tests and installed package smoke. |
 | H12 | Zero settings required, strict two-key file only, permission before storage or inference, invalidation on scope/destination changes and native fallback without permission. | Lifecycle tests, mock UI, headless and registered-provider Pi sessions. |
+| H13 | Durable bidirectional artifact references, no implicit artifact access or inference, no cross-branch exposure. | Registration, receipt, import, correction, projection and installed Pi tests. |
+| H14 | Bounded failure recovery and deterministic bookkeeping; repeated imports reuse safe work and protect readers. | Circuit, anchor, simulated outage, import reuse and snapshot retention tests. |
 
 ### 14.2 Empirical adoption targets (preliminary)
 
@@ -526,7 +532,7 @@ A single run cannot establish statistical generalizability. If quality targets a
 
 ### 14.3 Final handoff deliverables
 
-1. Complete implementation in a clean repository with package manifest, lockfile, versioned prompts, runtime schemas, migrations, and no private session logs.
+1. Complete implementation in a clean repository with package manifest, lockfile, versioned prompts, runtime schemas, and no private session logs.
 2. Automated tests and CI configuration, including fake worker, synthetic stress, real Pi integration fixture and branch/failure regression tests.
 3. Runnable analysis/replay/evaluation commands with a documented small synthetic dataset and private-log opt-in instructions.
 4. `README.md`: install/uninstall, supported Pi/Node versions, quick start, example settings, native/observational-memory coexistence, status/recall commands, data location, privacy, recovery, and troubleshooting.

@@ -14,6 +14,9 @@
   "files": [
     "dist",
     "docs/architecture.md",
+    "docs/artifacts.md",
+    "docs/import-maintenance.md",
+    "docs/resilience.md",
     "docs/decisions.md",
     "docs/evaluation.md",
     "docs/compatibility.md",

@@ -63,7 +63,7 @@ test("identity, edit masking, digest, transactional rollback and branch visibili
   assert.equal(db.history("aR").length, 1);
   db.close();
 });
-test("SQLite restart, migration, retry before commit and no replay after commit", (t) => {
+test("SQLite restart, retry before commit and no replay after commit", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pmk-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const f = join(dir, "db");
@@ -71,9 +71,6 @@ test("SQLite restart, migration, retry before commit and no replay after commit"
   db.append(a);
   const j = db.begin(db.pending(1), "test");
   db.close();
-  const old = new DatabaseSync(f);
-  old.exec("DROP INDEX confirmed;PRAGMA user_version=1");
-  old.close();
   db = new SqliteStore(f, "test");
   const p = db.pending(1),
     retry = db.begin(p, "test");
@@ -87,6 +84,31 @@ test("SQLite restart, migration, retry before commit and no replay after commit"
   db = new SqliteStore(f, "test");
   assert.equal(db.pending(1).length, 0);
   db.close();
+});
+test("live stores and snapshot readers reject unsupported schemas without changing data", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pmk-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "memory.sqlite");
+  const foreign = join(dir, "foreign.sqlite");
+  const other = new DatabaseSync(foreign);
+  other.exec("CREATE TABLE other(data TEXT)");
+  other.close();
+  assert.throws(() => new SqliteStore(foreign, "test"), /unsupported database schema/);
+  const store = new SqliteStore(file, "test");
+  store.append(a);
+  store.close();
+  const db = new DatabaseSync(file);
+  db.exec("PRAGMA user_version=99");
+  db.close();
+  assert.throws(() => new SqliteStore(file, "test"), /unsupported database schema/);
+  assert.throws(() => new SqliteStore(file, "test", { session: "reader" }), /unsupported database schema/);
+  const check = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.equal(check.prepare("PRAGMA user_version").get()?.user_version, 99);
+    assert.equal(check.prepare("SELECT body FROM piece").get()?.body, "alpha");
+  } finally {
+    check.close();
+  }
 });
 test("source adapter omits hidden and recursive inputs, marks exclusions and truncation", () => {
   const parse = (message: any) =>

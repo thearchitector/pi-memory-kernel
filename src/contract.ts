@@ -1,3 +1,4 @@
+import type { ArtifactHit, ArtifactSearch } from "./artifacts.js";
 import type { Origin, Source } from "./source.js";
 export type Piece = { id: string; part: number; pos: number; text: string; digest: string; role: string };
 export type Hit = Piece & { rank?: number };
@@ -63,9 +64,13 @@ export interface MemoryStore {
   select(id: string | null): void;
   pending(limit: number): Piece[];
   focus(): Piece[];
+  recent(limit: number, offset: number): Piece[];
   anchors(limit: number, offset?: number): Piece[];
+  anchorRuns(limit: number): (Piece & { repeats: number })[];
   evidence(id: string, part?: number, digest?: string): Piece | undefined;
   search(opts: Search): Hit[];
+  artifacts(opts: ArtifactSearch): ArtifactHit[];
+  artifactKeys(cues: string[]): string[];
   boundaries(limit: number, offset: number): string[];
   records(opts: Search): RecordVersion[];
   history(id: string, offset?: number): RecordVersion[];

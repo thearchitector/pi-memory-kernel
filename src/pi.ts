@@ -8,18 +8,21 @@ import type {
   SessionBeforeCompactEvent,
   SessionEntry,
 } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type Access, workerModel } from "./access.js";
 import type { Config } from "./config.js";
-import { identify } from "./discovery.js";
+import { type ImportSelection, identify } from "./discovery.js";
 import { Generations, type Progress, privateDirectory } from "./generations.js";
 import { bootstrap } from "./import.js";
-import { Kernel } from "./kernel.js";
+import { Kernel, mechanical } from "./kernel.js";
 import { headroom, RECALL_WRAP, SUMMARY_WRAP } from "./projection.js";
 import { cost, hash, toSource } from "./source.js";
 import { SqliteStore } from "./sqlite.js";
 import type { Worker } from "./worker.js";
 
 const marker = "pmk:recall:v1";
+const retryDelay = 60_000;
+const probeDelay = 15 * 60_000;
 const size = (v: unknown) => cost(JSON.stringify(v));
 const owner = (leaf: string | null, kept: string, summary: string) =>
   hash(JSON.stringify(["pmk/1", leaf, kept, summary]));
@@ -98,7 +101,11 @@ export class Runtime {
   private transient?: string;
   private recovering = false;
   private candidate?: string;
-  private cooling = 0;
+  private workerFailures = 0;
+  private retryAt = 0;
+  private probing = false;
+  private extraction?: Promise<boolean>;
+  private catchUpTimedOut = false;
   private task?: Promise<void>;
   private wake?: ReturnType<typeof setTimeout>;
   private controller = new AbortController();
@@ -208,51 +215,83 @@ export class Runtime {
   get active() {
     return !this.paused && !this.closed && !this.otherOwner;
   }
-  maintain(ctx: Context) {
-    if (
-      !this.active ||
-      this.blocked ||
-      this.task ||
-      this.busy ||
-      Date.now() < this.cooling ||
-      !this.access.valid(ctx)
-    )
-      return;
-    const k = this.kernel;
-    this.task = (async () => {
-      let full = false;
-      try {
-        for (let i = 0; i < 4 && !this.blocked && !this.busy && this.active; i++) {
-          if (!(await k.run(this.controller.signal, this.recovering || !!this.cooling))) break;
-          full = i === 3;
-          this.cooling = 0;
-          this.failure = "";
-          ctx.ui.setStatus("pmk", undefined);
-        }
-      } catch {
-        if (!this.blocked && !this.closed && !this.busy && !this.paused) {
-          this.cooling = Date.now() + 60000;
-          this.warn(ctx, "worker unavailable; native fallback, retry scheduled");
+  private schedule(ctx: Context, delay: number) {
+    clearTimeout(this.wake);
+    this.wake = setTimeout(() => this.maintain(ctx, true), delay);
+    this.wake.unref();
+  }
+  // Maintenance and a simultaneous checkpoint can await the same transaction.
+  // Count its outcome once, including validation/commit, not once per waiter.
+  private extract(ctx: Context, signal: AbortSignal, force: boolean, automatic: boolean) {
+    if (this.extraction) return this.extraction;
+    const [head] = this.db.pending(1);
+    if (!head) return false;
+    const local = mechanical(head);
+    const open = this.workerFailures >= 2;
+    if (!local && (Date.now() < this.retryAt || (open && automatic))) return false;
+    this.probing = open && !local;
+    // Reserve the slot before dispatch: cancelling cannot refund a paid probe.
+    if (this.probing) this.retryAt = Date.now() + probeDelay;
+    const calls = this.kernel.metrics.calls;
+    this.extraction = this.kernel
+      .run(signal, force || !!this.workerFailures, !this.workerFailures)
+      .then(
+        (progress) => {
+          if (progress && this.kernel.metrics.calls > calls && this.workerFailures) {
+            this.workerFailures = this.retryAt = 0;
+            clearTimeout(this.wake);
+            this.failure = "";
+            ctx.ui.setStatus("pmk", undefined);
+          }
+          return progress;
+        },
+        (error: unknown) => {
+          if (
+            !this.active ||
+            this.blocked ||
+            !this.access.valid(ctx) ||
+            (error instanceof Error && error.message === "worker aborted" && !this.catchUpTimedOut)
+          )
+            return false;
+          if (local) {
+            this.warn(ctx, "local archival unavailable");
+            return false;
+          }
+          this.workerFailures++;
           clearTimeout(this.wake);
-          this.wake = setTimeout(() => this.maintain(ctx), 60001);
-          this.wake.unref();
-        }
-      } finally {
-        this.task = undefined;
-        if (
-          (this.recovering || full) &&
-          this.active &&
-          !this.blocked &&
-          !this.busy &&
-          !this.cooling &&
-          this.db.pending(1).length
-        ) {
-          clearTimeout(this.wake);
-          this.wake = setTimeout(() => this.maintain(ctx), 100);
-          this.wake.unref();
-        }
+          if (this.workerFailures === 1) {
+            this.retryAt = Date.now() + retryDelay;
+            this.schedule(ctx, retryDelay + 1);
+            this.warn(ctx, "worker unavailable; one retry scheduled");
+          } else {
+            this.retryAt = Date.now() + probeDelay;
+            this.warn(ctx, "worker circuit open; probe on later activity after cooldown");
+          }
+          return false;
+        },
+      )
+      .finally(() => {
+        this.probing = false;
+        this.extraction = undefined;
+      });
+    return this.extraction;
+  }
+  maintain(ctx: Context, automatic = false) {
+    if (!this.active || this.blocked || this.task || this.busy || !this.access.valid(ctx)) return;
+    this.task = this.maintainBatch(ctx, automatic).finally(() => {
+      this.task = undefined;
+    });
+  }
+  private async maintainBatch(ctx: Context, automatic: boolean) {
+    try {
+      for (let i = 0; i < 4 && !this.blocked && !this.busy && this.active; i++) {
+        if (!(await this.extract(ctx, this.controller.signal, this.recovering, automatic))) return;
       }
-    })();
+      if (this.active && !this.blocked && !this.busy && !this.workerFailures && this.db.pending(1).length)
+        this.schedule(ctx, 100);
+    } catch {
+      if (this.active) this.warn(ctx, "maintenance unavailable");
+    }
   }
   turn(message: unknown) {
     const m = message as { role: string; usage: Parameters<typeof report>[1] };
@@ -268,13 +307,16 @@ export class Runtime {
   }
   async compact(e: SessionBeforeCompactEvent, ctx: Context, pi: ExtensionAPI) {
     if (this.blocked) return { cancel: true as const };
-    if (!this.active) return;
+    if (!this.active || this.busy) return;
     const start = performance.now();
     this.busy = true;
     const expired = () => performance.now() - start >= this.c.compactionCatchUpTimeoutMs;
     const timeout = AbortSignal.timeout(this.c.compactionCatchUpTimeoutMs),
       signal = AbortSignal.any([timeout, e.signal, this.controller.signal]);
-    const cancel = () => this.kernel.abort();
+    const cancel = () => {
+      this.catchUpTimedOut = timeout.aborted;
+      this.kernel.abort();
+    };
     signal.addEventListener("abort", cancel, { once: true });
     try {
       this.sync(ctx);
@@ -284,11 +326,10 @@ export class Runtime {
       if (e.reason === "overflow") this.disableRecall = true;
       if (!leaf || e.customInstructions || !validBoundary(e.branchEntries, kept))
         return this.fallback(ctx, "unsafe boundary or custom instructions");
-      if (this.cooling > Date.now()) return this.fallback(ctx, "worker cooling down");
       for (let i = 0; i < this.c.compactionCatchUpMaxChunks && this.db.pending(1).length; i++) {
         signal.throwIfAborted();
         if (expired()) throw Error("deadline");
-        if (!(await this.kernel.run(signal))) break;
+        if (!(await this.extract(ctx, signal, true, false))) break;
       }
       if (this.db.pending(1).length || leaf !== ctx.sessionManager.getLeafId() || this.closed || this.paused)
         return this.fallback(ctx, "incomplete coverage");
@@ -312,6 +353,7 @@ export class Runtime {
       return this.fallback(ctx, "checkpoint unavailable");
     } finally {
       this.busy = false;
+      this.catchUpTimedOut = false;
       signal.removeEventListener("abort", cancel);
       this.totals.compactionMs += performance.now() - start;
     }
@@ -330,7 +372,6 @@ export class Runtime {
         this.kernel.abort();
       }
     } else {
-      if (this.cooling <= Date.now()) this.cooling = 0;
       this.totals.compactions++;
       this.post = true;
     }
@@ -379,7 +420,7 @@ export class Runtime {
       if (owned) ctx.abort();
       return;
     }
-    const allowed = !this.disableRecall && !this.cooling;
+    const allowed = !this.disableRecall && !this.workerFailures;
     const recall = allowed ? p.recall : "";
     const used = (owned ? cost(p.summary) + SUMMARY_WRAP : 0) + (recall ? cost(recall) + RECALL_WRAP : 0);
     if (used > budget) throw Error("aggregate overflow");
@@ -400,7 +441,36 @@ export class Runtime {
       });
     return { messages: updated };
   }
+  // Avoid scanning an entire branch for diagnostics. A tree change or a
+  // missing/long suffix has unknown lag until the next reconciliation.
+  private evidenceLag(ctx: Context) {
+    if (!this.access.valid(ctx)) return null;
+    const sm = ctx.sessionManager;
+    const leaf = this.db.leaf;
+    let at = sm.getLeafId();
+    for (let n = 0; n <= 256; n++) {
+      if (at === leaf) return n;
+      if (!at) break;
+      const entry = sm.getEntry(at);
+      if (!entry) break;
+      at = entry.parentId;
+    }
+    return null;
+  }
   status(ctx: Context) {
+    const {
+      entries: evidenceCoverage,
+      coverage: semanticCoverage,
+      lag: semanticLag,
+      ...stats
+    } = this.db.stats();
+    const state = this.probing
+      ? "half-open"
+      : this.workerFailures >= 2
+        ? "open"
+        : this.workerFailures
+          ? "backoff"
+          : "closed";
     return {
       authorized: true,
       conflict: this.otherOwner,
@@ -411,11 +481,20 @@ export class Runtime {
       workerModel: this.kernel.worker.name,
       session: hash(this.db.session).slice(0, 12),
       archiveBytes: this.file === ":memory:" ? null : statSync(this.file).size,
-      ...this.db.stats(),
+      ...stats,
+      evidenceCoverage,
+      evidenceLag: this.evidenceLag(ctx),
+      semanticCoverage,
+      semanticLag,
+      workerHealth: {
+        state,
+        consecutiveFailures: this.workerFailures,
+        retryAt: this.retryAt || null,
+      },
       ...this.totals,
       metrics: this.kernel.metrics,
       reason: this.failure,
-      optionalRecall: this.active && !this.disableRecall && !this.cooling,
+      optionalRecall: this.active && !this.disableRecall && !this.workerFailures,
     };
   }
   private audience(ctx: Context) {
@@ -446,7 +525,7 @@ export class Runtime {
       catalog.close();
     }
   }
-  async importProject(ctx: Context) {
+  async importProject(ctx: Context, selection: ImportSelection) {
     if (!this.active || !this.access.valid(ctx) || this.blocked || this.busy || !ctx.hasUI || !ctx.isIdle())
       throw Error("import not available");
     const controller = new AbortController();
@@ -470,6 +549,8 @@ export class Runtime {
         parent: this.access.parent,
         cwd: this.access.root,
         sessionDir: ctx.sessionManager.getSessionDir(),
+        ...selection,
+        agentDir: getAgentDir(),
         audience: this.audience(ctx),
         config: this.c,
         worker: this.kernel.worker,
@@ -485,7 +566,17 @@ export class Runtime {
             "Import project memory?",
             [
               `Project: ${JSON.stringify(p.root)}`,
-              `${p.sessions} historical sessions, ${p.documents} artifacts; ${p.skipped} skipped. Current session stays separate.`,
+              ...(p.paths.length
+                ? [
+                    p.manifest
+                      ? `Manifest: ${JSON.stringify(p.manifest.path)} · ${p.paths.length} distinct file${p.paths.length === 1 ? "" : "s"}\nSHA-256: ${p.manifest.digest}\nConfirm only if you reviewed this list.`
+                      : `Paths: ${p.paths.map((path) => JSON.stringify(path)).join(", ")}`,
+                    `${p.documents} documents: ${p.added} new, ${p.modified} changed, ${p.unchanged} unchanged; ${p.removed} prior documents will leave this scope. ${p.skipped} skipped.`,
+                    "Plain text includes source code regardless of extension. Other imported paths and Pi history will be preserved.",
+                  ]
+                : [
+                    `${p.sessions} historical Pi sessions; ${p.skipped} skipped. Current session stays separate. Imported documents will be preserved.`,
+                  ]),
               `${p.unique} events, ${p.duplicates} duplicates, ~${p.bytes} bytes.`,
               `Worker ${p.worker}: ~${p.estimatedCalls} calls, estimated USD ${estimate} (not a ceiling; retries and actual billing may vary).`,
               "The provider will receive potentially sensitive content. Confirm only if authorized.",
@@ -505,7 +596,9 @@ export class Runtime {
         },
       });
       if (this.progress?.phase === "empty")
-        return "No eligible historical sessions or knowledge artifacts. Existing memory unchanged.";
+        return selection.manifest || selection.paths?.length
+          ? "No eligible documents. Existing memory unchanged."
+          : "No eligible historical sessions. Existing memory unchanged.";
       if (this.progress?.phase !== "cancelled") await this.loadProject(ctx);
       return this.progress?.phase === "cancelled"
         ? "Cancelled; previous memory retained."

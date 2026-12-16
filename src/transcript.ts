@@ -19,6 +19,16 @@ const known = new Set([
 export function requireValid(condition: unknown): asserts condition {
   if (!condition) throw Error("invalid input");
 }
+// Recheck immutable bytes without parsing unrelated JSONL bodies again.
+export async function sessionDigest(path: string, signal: AbortSignal) {
+  const digest = createHash("sha256");
+  for await (const chunk of createReadStream(path, {
+    signal,
+    flags: (constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK) as unknown as string,
+  }))
+    digest.update(chunk);
+  return digest.digest("hex");
+}
 export async function* entries(
   path: string,
   digest = createHash("sha256"),

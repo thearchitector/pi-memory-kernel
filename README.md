@@ -21,16 +21,18 @@ pi
 
 To try PMK without installing it, skip `pi install` and launch `pi -e /absolute/path/to/pi-memory-kernel` instead. Disable other compaction extensions first. Pi cannot reliably detect every competing extension.
 
-**Review the first-use prompt.** It names the project directory, the memory worker, and the main model. Approval lets PMK store unencrypted, searchable copies of visible session history and tool data locally. It also permits additional inference calls that may cost money or use subscription quota. The worker receives excerpts and interpretations; the main model receives recalled content. Redaction can miss secrets.
+**Review the first-use prompt.** It names the project directory, the memory worker, and the main model. Approval lets PMK store unencrypted, searchable copies of visible session history and tool data locally. It also permits additional inference calls that may cost money or use subscription quota. The worker receives excerpts and interpretations; the main model receives recalled content, including artifact references. Redaction can miss secrets.
 
 Approve to start working normally. **No configuration or special prompts are required.** If you decline, or start a headless session without matching approval, native Pi continues without PMK indexing, inference, recall, or compaction.
 
-| To…                                                                | Use                            |
-| ------------------------------------------------------------------ | ------------------------------ |
-| Check authorization, coverage, usage, failures, or import progress | `/pmk:status`                  |
-| Bring in eligible past sessions and documents                      | `/pmk:import` while Pi is idle |
+| To…                                                                | Use                                               |
+| ------------------------------------------------------------------ | ------------------------------------------------- |
+| Check authorization, coverage, usage, failures, or import progress | `/pmk:status`                                     |
+| Import past Pi sessions for this project                           | `/pmk:import`                                     |
+| Import specific documents or directories                           | `/pmk:import docs README.md`                      |
+| Import a curated list of files                                     | `/pmk:import --manifest .research/pmk-import.txt` |
 
-Both commands take no arguments. Import is optional and requires separate confirmation.
+Import is optional. Run it while Pi is idle and review the separate confirmation before proceeding.
 
 ## 2. How it works
 
@@ -62,9 +64,28 @@ flowchart TD
 
 [Pi sessions form a tree](https://docs.pi.dev/latest/session-format). PMK follows the selected entry’s ancestors, not the order of lines in the session file. Switching branches excludes abandoned conclusions; editing a message hides the old text from recall and triggers reprocessing. A fork gets its own live database. PMK does not watch files or inspect Git, so external changes matter only when Pi observes them or you explicitly import them.
 
+### Linking artifacts to memory
+
+PMK remembers **why an artifact matters**. Your project keeps the artifact. Ask Pi to link a receipt, dataset, paper, or build to an observation or decision. For example: “Link the last measurement to `.campaign/trials/042/receipt.json`, field `/chargedBytes`, so we can find the control later.”
+
+```mermaid
+flowchart LR
+    A[Visible observation] -->|Cited by| B[Versioned conclusion]
+    A <-->|Evidence link| C[Artifact reference]
+    B <-->|Revision link| C
+    C -.->|Identifier only| D[Project-owned artifact]
+```
+
+Pi can use two tools:
+
+- **`pmk_link`** records a reference with a relation, target IDs, and optional locator, version, SHA-256, byte count, or short description. It can target evidence before the worker has interpreted it. Registration itself requires **no additional inference**.
+- **`pmk_recall`** reads memory in either direction. For example, `{"artifact":".campaign/trials/042/receipt.json"}` finds linked history. `{"recordIds":["r87afe51"],"includeArtifacts":true}` finds the references for a record. Use `@recent` to find evidence IDs or `@artifacts` to list associations.
+
+An identifier can refer to a hidden path, a URL, or an external system. PMK never opens, uploads, or verifies a resource because it was linked. A supplied digest is a claim, not independent proof. Project tools can also [emit references directly](docs/artifacts.md) without a separate agent call.
+
 ### How memory gets into context
 
-Before a model request, PMK uses recent messages, tool activity, and open tasks to identify the current focus. It searches evidence and conclusions with [SQLite FTS5 and BM25](https://www.sqlite.org/fts5.html#the_bm25_function), then weighs exact matches, linked records, topic diversity, and the space each item needs. A short-lived cache lets Pi reuse the selection without another model call. A focus shift, new revision, or branch change can invalidate it.
+Before a model request, PMK uses recent messages, tool activity, and open tasks to identify the current focus. It searches evidence and conclusions with [SQLite FTS5 and BM25](https://www.sqlite.org/fts5.html#the_bm25_function), then weighs exact matches, linked records, topic diversity, and the space each item needs. An exact artifact identifier in recent activity can bring back linked evidence even when the wording differs. A short-lived cache lets Pi reuse the selection without another model call. A focus shift, new revision, or branch change can invalidate it.
 
 | Layer                     | What Pi receives                                                        | Default ceiling |
 | ------------------------- | ----------------------------------------------------------------------- | --------------: |
@@ -75,6 +96,8 @@ Before a model request, PMK uses recent messages, tool activity, and open tasks 
 
 The first three layers form PMK’s compaction summary. All four share a **20,000-unit ceiling**. PMK counts UTF-8 bytes plus formatting reserves, not exact provider tokens. It lowers the available budget to account for the model window, system prompt, tools, recent messages, and response space. This bounds PMK’s automatic contribution, not the entire request or the archive.
 
+When repeated user messages would overflow the protected layer, PMK can represent consecutive identical short messages once, with a count. All originals remain available through `@anchors`. Distinct requirements are never merged by guesswork.
+
 When the selection omits a detail, Pi can use the read-only `pmk_recall` tool to page through evidence, inspect earlier revisions, or list open work with `@open`. Retrieval is lexical, so a paraphrase can miss an otherwise relevant record.
 
 ### Compaction and recovery
@@ -83,13 +106,40 @@ When the selection omits a detail, Pi can use the read-only `pmk_recall` tool to
 
 PMK confirms a checkpoint only after it matches the summary and boundary Pi actually saved. On restart, it reconciles the active branch with committed work and resumes pending batches. Between compactions, it can refresh its own summary for a request without rewriting the session log.
 
+**Stored does not mean understood.** `/pmk:status` reports evidence coverage separately from pending interpretation. A worker failure allows one automatic retry after a minute. After a second failure, PMK waits at least 15 minutes and for new activity before probing again. [Recovery and fallback rules](docs/resilience.md) keep ordinary Pi available without an endless paid retry loop.
+
 ### Optional project import
 
-Run `/pmk:import` to discover [eligible sessions and documents](docs/discovery.md) for the exact project directory. Review the sources, worker, and estimated cost before confirming. **The estimate is not a spending limit.**
+**PMK does not search your project for documents.** With no arguments, `/pmk:import` looks only for [eligible historical Pi sessions](docs/discovery.md) from the exact project directory. With paths, it imports only those files and directories, without scanning Pi history.
+
+For example, run these commands separately:
+
+```text
+/pmk:import .research/decisions
+/pmk:import docs README.md "lab notes/results.csv"
+/pmk:import
+```
+
+The second import adds to the first. The third adds Pi history without rereading your documents. Rerun `/pmk:import .research/decisions` to refresh just that directory. Review the proposed changes, including any files that disappeared from the selected directory, the worker, and the estimated cost. **The estimate is not a spending limit.**
+
+Use project-relative paths and quote paths containing spaces. Directories include plain text recursively, **including source code**, regardless of extension. PMK skips binary files. Name hidden directories explicitly. Path patterns are supported inside manifests only. There is no shell expansion. See [text and safety checks](docs/discovery.md). Registering a reference with `pmk_link` never selects it for import.
+
+**For large workspaces**, ask your agent to prepare a file list, then review it yourself. For example, save this as `.research/pmk-import.txt`:
+
+```text
+.research/roadmap.md
+.research/decisions/
+.research/experiments/*/conclusion.md
+.research/lab notes/**/negative results.txt
+```
+
+Run `/pmk:import --manifest .research/pmk-import.txt`. Each line selects a file, a recursive directory, or a glob. Use paths relative to the **project root** and leave spaces unquoted. PMK never runs a shell command or indexes the manifest itself.
+
+For large trees, prefer narrow patterns like `experiments/*/conclusion.md`. Directories and recursive `**` globs have no entry-count cap. Broad selections can take time and memory even before confirmation. Overlapping matches are imported once. Rerunning a shorter list **does not remove** earlier imports. [Manifest rules and limits](docs/discovery.md#file-manifests).
 
 ```mermaid
 flowchart TD
-    A[Discover and deduplicate sources] --> B[Estimate volume and cost]
+    A[Select Pi history or named paths and deduplicate] --> B[Estimate volume and cost]
     B --> C{Confirm import?}
     C -->|No| D[Keep the current snapshot]
     C -->|Yes| E[Process a separate staging snapshot]
@@ -101,7 +151,7 @@ flowchart TD
 
 Import uses the same extraction and validation pipeline as live sessions, but writes to a separate project snapshot. PMK groups overlapping histories so it can exclude the active session’s own family from project recall. Imported material is historical evidence, not a current instruction or a live view of your project.
 
-Import blocks other work. Press **Esc** in the terminal to cancel, then rerun the command to resume unchanged inputs. PMK leaves original sessions and documents untouched.
+Import blocks other work. Press **Esc** in the terminal to cancel, then rerun the command to resume unchanged inputs. PMK reuses matching validated work and [retires older snapshots](docs/import-maintenance.md) while protecting the active, previous, and still-open snapshots. PMK leaves original sessions and documents untouched.
 
 ### Design influences and prior work
 

@@ -94,7 +94,7 @@ test("timeouts, rate limit backoff ceiling and cancellation release concurrency 
   add("first");
   const p = k.run();
   assert.equal(k.run(), p);
-  await assert.rejects(p, /aborted/);
+  await assert.rejects(p, /timeout/);
   const second = k.run();
   k.abort();
   await assert.rejects(second, /aborted/);
@@ -215,6 +215,15 @@ test("old constraints, explicit user revision, pin policy and visible overflow",
   assert.match(p.summary, /replace alpha with beta/);
   assert.match(p.summary, /pin r/);
   for (let i = 0; i < 200; i++) add("new constraint", "user");
+  const repeats = k.project();
+  assert.ok(!repeats.blocked);
+  assert.match(repeats.summary, /x200 consecutive/);
+  assert.match(repeats.summary, /target: alpha/);
+  assert.equal(
+    k.inspect({ query: "@anchors", cursor: 200, limit: 1 }).items[0].text,
+    "replace alpha with beta",
+  );
+  for (let i = 0; i < 200; i++) add(`unique constraint ${i}`, "user");
   assert.ok(k.project().blocked);
   assert.equal(k.inspect({ query: "@anchors", limit: 1 }).cursor, 1);
 });

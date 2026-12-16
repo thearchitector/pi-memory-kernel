@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { fixture, readBatch } from "./pi-helpers.js";
 
 test("clean offline production tarball installs without host dependencies and loads via Pi package discovery", async (t) => {
@@ -35,4 +36,25 @@ test("clean offline production tarball installs without host dependencies and lo
   const cp = fx.runtime.session.sessionManager.getBranch().findLast((e) => e.type === "compaction")!;
   assert.ok(cp?.fromHook);
   assert.match(cp.summary, /seed 179/);
+  const entry = fx.runtime.session.sessionManager
+    .getBranch()
+    .find((e) => e.type === "message" && e.message.role === "user")!;
+  const link = {
+    artifact: "urn:trial:179",
+    relation: "motivates",
+    evidenceIds: [entry.id],
+    locator: "packed-receipt",
+  };
+  await fx.prompt(
+    "attach receipt",
+    fauxAssistantMessage([fauxToolCall("pmk_link", link)], { stopReason: "toolUse" }),
+    fauxAssistantMessage([fauxToolCall("pmk_recall", { artifact: link.artifact })], {
+      stopReason: "toolUse",
+    }),
+    "ok",
+  );
+  assert.match(
+    JSON.stringify(fx.requests.at(-1)?.messages.findLast((m) => m.role === "toolResult")),
+    /packed-receipt/,
+  );
 });
