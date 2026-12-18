@@ -110,7 +110,7 @@ When automatic compaction is enabled, PMK can propose an early checkpoint at the
 
 PMK confirms a checkpoint only after it matches the summary and boundary Pi actually saved. On restart, it reconciles the active branch with committed work and resumes pending batches. Between compactions, PMK keeps protected references near the start of the prompt. It puts changing decisions, open work and recall together at the end, without rewriting the session log. Under pressure it can serve just the references. If even these cannot fit safely, it still stops rather than silently losing constraints.
 
-**Stored does not mean understood.** `/pmk:status` reports evidence coverage separately from pending interpretation. A rejected proposal gets targeted feedback. If it still fails, PMK can try a smaller batch without skipping evidence. A failed extraction gets one retry after a minute. After a second failure, PMK waits at least 15 minutes and for new activity before probing again. Imports share this cooldown. Check `workerHealth.lastFailure`, `metrics.lastRejection` and `contextIssue` to distinguish worker errors from insufficient context space. [Recovery and fallback rules](docs/resilience.md) keep ordinary Pi available without an endless paid retry loop.
+**Stored does not mean understood.** `/pmk:status` reports evidence coverage separately from pending interpretation. A rejected proposal gets targeted feedback. If it still fails, PMK can try a smaller batch without skipping evidence. A failed extraction gets one retry after a minute. After a second failure, PMK waits at least 15 minutes and for new activity before probing again. Imports share this cooldown. The status report separates worker retries from context warnings. If it says **Restoring checkpoint**, wait for the inherited history to finish processing. **Caught up** means no indexed work is pending; sending your next message does not restart recovery. [Recovery and fallback rules](docs/resilience.md) keep ordinary Pi available without an endless paid retry loop.
 
 ### Optional project import
 
@@ -192,7 +192,7 @@ Configure the memory worker independently of the main agent in Pi’s agent dire
 
 To keep the current model but request low reasoning effort, use `{"worker":{"reasoning":"low"}}`. This does not change the main agent’s thinking level. Pi and the provider determine which levels the model supports. Higher levels can increase latency and cost.
 
-Restart Pi after editing. `/pmk:status` shows the resolved `workerModel` and requested `workerReasoning`. Memory is partitioned by the exact canonical project directory and exclusions. Reusing a directory path reuses its project identity. Switching models can send recalled content to a different provider. Unless you set `worker.model`, the worker follows the current Pi model.
+Restart Pi after editing. `/pmk:status` shows the resolved worker model and requested reasoning level. Memory is partitioned by the exact canonical project directory and exclusions. Reusing a directory path reuses its project identity. Switching models can send recalled content to a different provider. Unless you set `worker.model`, the worker follows the current Pi model.
 
 To stop using PMK, remove it through Pi or omit `-e`. To delete PMK’s indexes and imported snapshots, stop Pi and remove `pmk` under its agent directory. This does not delete Pi’s logs or saved summaries.
 

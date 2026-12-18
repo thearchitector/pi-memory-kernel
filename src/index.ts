@@ -4,15 +4,19 @@ import { resolveAccess, settings } from "./access.js";
 import { prepareLinks } from "./artifacts.js";
 import { ManifestError, parseImport } from "./discovery.js";
 import { Runtime } from "./pi.js";
+import { formatStatus } from "./status.js";
 
 export default function memoryKernel(pi: ExtensionAPI) {
   let runtime: Runtime | undefined;
   let lifecycle: AbortController | undefined;
   let reason = "session not started";
   let retryAt = 0;
-  function failed(ctx: ExtensionContext) {
+  function failed(ctx: ExtensionContext, error?: unknown) {
     retryAt = Date.now() + 60000;
-    reason = "paused; check pmk.json, model, project scope and storage";
+    reason =
+      error instanceof Error && error.message === "immutable source conflict"
+        ? "paused; session evidence differs from the stored index"
+        : "paused; check pmk.json, model, project scope and storage";
     if (runtime) {
       runtime.paused = true;
       runtime.kernel.abort();
@@ -42,8 +46,8 @@ export default function memoryKernel(pi: ExtensionAPI) {
       if (current.closed) return;
       if (!current.active) current.warn(ctx, "other compactor detected; PMK inactive");
       else current.maintain(ctx);
-    } catch {
-      if (!controller.signal.aborted) failed(ctx);
+    } catch (error) {
+      if (!controller.signal.aborted) failed(ctx, error);
     }
   }
   pi.on("session_start", (_, ctx) => start(ctx));
@@ -248,7 +252,7 @@ export default function memoryKernel(pi: ExtensionAPI) {
         return;
       }
       try {
-        ctx.ui.notify(JSON.stringify(runtime ? runtime.status(ctx) : { active: false, reason }), "info");
+        ctx.ui.notify(runtime ? formatStatus(runtime.status(ctx)) : `PMK inactive · ${reason}`, "info");
       } catch {
         failed(ctx);
       }

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import pmk from "../src/index.js";
 import { fixture, readBatch } from "./pi-helpers.js";
@@ -33,6 +35,39 @@ test("PMK installed in Pi: compact a split batch, resume, recall, and preserve p
   );
   assert.doesNotMatch(readFileSync(file, "utf8"), /PMK\/1 recall/);
 });
+test("the first user message after rebuilding an edited checkpoint reaches Pi without manual compaction", async (t) => {
+  const { runtime, agentDir, bind, prompt, requests } = await fixture(t, [
+    pmk,
+    (pi) => {
+      pi.on("turn_end", (e) => {
+        if (JSON.stringify(e.message).includes("erase-this"))
+          return {
+            entries: [...e.entries, { type: "context_edit", targetId: e.messageEntryId, replacement: null }],
+          };
+      });
+    },
+  ]);
+  await prompt("preserve seed 179", readBatch("alpha", "beta"), "decision: preserve seed");
+  await runtime.session.compact();
+  await prompt("edit test", "erase-this");
+  const file = runtime.session.sessionFile!;
+  await runtime.newSession();
+  await bind();
+  // Remove only the disposable fixture's sidecar; keep Pi's actual saved branch.
+  rmSync(join(agentDir, "pmk"), { recursive: true });
+  await runtime.switchSession(file);
+  await bind();
+  await flush();
+  const before = requests.length;
+  await prompt("continue investigation", "continued");
+  assert.equal(requests.length, before + 1);
+  const context = JSON.stringify(requests.at(-1)?.messages);
+  assert.match(context, /preserve seed 179/);
+  assert.match(context, /continue investigation/);
+  assert.doesNotMatch(context, /erase-this/);
+  assert.equal(runtime.session.sessionManager.getBranch().filter((e) => e.type === "compaction").length, 1);
+});
+
 test("configured model and reasoning reach the Pi worker provider independently of the agent", async (t) => {
   const fx = await fixture(t, [pmk], { registryWorker: true });
   let calls = 0;

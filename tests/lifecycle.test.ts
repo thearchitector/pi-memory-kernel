@@ -11,6 +11,7 @@ import { config } from "../src/config.js";
 import pmk from "../src/index.js";
 import { Runtime, validBoundary } from "../src/pi.js";
 import { SqliteStore } from "../src/sqlite.js";
+import { formatStatus } from "../src/status.js";
 
 function harness(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "pmk-hooks-")),
@@ -165,14 +166,15 @@ test("exact surface, explicit document scope, blocking confirmation, cancellable
     /not registered/,
   );
   await commands["pmk:status"]("", ctx);
-  assert.equal(JSON.parse(notices.at(-1)!).import.phase, "awaiting confirmation");
+  assert.match(notices.at(-1)!, /Import: awaiting confirmation/);
   key("\x1b");
   await promise;
   assert.equal(events.input({}, ctx), undefined);
   ctx.ui.confirm = async () => true;
   await commands["pmk:import"]('"README.md"', ctx);
   await commands["pmk:status"]("", ctx);
-  assert.equal(JSON.parse(notices.at(-1)!).import.phase, "active");
+  assert.match(notices.at(-1)!, /Project: active/);
+  assert.doesNotMatch(notices.at(-1)!, /inputDigest|generation|batch|[a-f0-9]{64}/);
   assert.doesNotMatch(notices.at(-1)!, /Basalt/);
   const call = (args: object) => tools.pmk_recall("id", args, null, null, ctx);
   const result = await call({ scope: "project", query: "Basalt" });
@@ -424,11 +426,10 @@ test("TUI status bypasses Pi's queued input while extraction is pending; other i
     editor = "/pmk:status";
     assert.equal(key("x"), undefined);
     assert.deepEqual(key(enter), { consume: true });
-    const info = JSON.parse(notices.at(-1)!).import;
-    assert.equal(info.phase, "extracting");
-    assert.equal(info.calls, 1);
-    assert.equal(info.batch.slots, 1);
-    assert(info.inFlightMs >= 0);
+    const info = notices.at(-1)!;
+    assert.match(info, /Import: extracting · 0\/1 processed/);
+    assert.match(info, /1 calls?/);
+    assert.match(info, /In flight: 1 slots? · \d+ pieces?.*\d+s/);
     assert.doesNotMatch(notices.at(-1)!, /confidentialExample/);
     assert.equal(editor, "");
     assert(r.blocked);
@@ -596,6 +597,117 @@ test("proactive compaction defers on disabled policy, cancellation, and lag, the
   assert.equal(r.db.checkpoint()?.confirmed, "saved");
 });
 
+test("checkpoint recovery blocks only until inherited evidence is covered, even across restart under pressure", async (t) => {
+  const { ctx, pi, add, entries, compact, aborted } = harness(t);
+  const c = config();
+  const access = (await resolveAccess(ctx, c, new AbortController().signal))!;
+  add("a", "protect signal", "user");
+  add("b", "task: measure signal");
+  let r = new Runtime(ctx, c, access);
+  const cp = (await r.compact(compact(), ctx, pi))!.compaction!;
+  await r.close();
+  rmSync(r.file);
+  entries.push({ type: "compaction", id: "c", parentId: "b", ...cp });
+  add("d", "failed attempt");
+  entries.push({ type: "context_edit", id: "e", parentId: "d", targetId: "d", replacement: null });
+  ctx.model.contextWindow = 272000;
+  ctx.model.maxTokens = 128000;
+  ctx.getContextUsage = () => ({ tokens: 229045, contextWindow: 272000 });
+  const project = () =>
+    r.context({ messages: [{ role: "compactionSummary", summary: cp.summary }] } as any, ctx);
+  r = new Runtime(ctx, c, access);
+  t.after(() => r.close());
+  assert.equal(project(), undefined);
+  assert.equal(aborted(), 1);
+  assert.match(r.status(ctx).contextIssue!, /recovery pending/);
+  assert.match(formatStatus(r.status(ctx)), /Restoring checkpoint/);
+  r.maintain(ctx);
+  await flush();
+  assert.equal(r.status(ctx).semanticLag, 0);
+  assert.equal(r.status(ctx).contextIssue, null);
+  assert.doesNotMatch(formatStatus(r.status(ctx)), /Restoring checkpoint|recovery pending/);
+  assert.equal(r.db.checkpoint(), undefined);
+  await r.close();
+  r = new Runtime(ctx, c, access);
+  assert.equal(r.status(ctx).semanticLag, 0);
+  add("f", "continue now", "user");
+  assert.match(JSON.stringify(project()), /protect signal/);
+  assert.equal(r.status(ctx).semanticLag, 1);
+  assert.equal(aborted(), 1);
+  assert.equal(r.status(ctx).managedBudget, 2000);
+  assert.equal(r.status(ctx).metrics.calls, 0);
+});
+
+test("a new turn queued during catch-up cannot move the inherited recovery boundary", async (t) => {
+  const { ctx, pi, add, entries, compact, aborted } = harness(t);
+  const c = config(),
+    access = (await resolveAccess(ctx, c, new AbortController().signal))!;
+  add("a", "preserve original", "user");
+  add("b", "task: compare alternatives");
+  const original = new Runtime(ctx, c, access);
+  const cp = (await original.compact(compact(), ctx, pi))!.compaction!;
+  await original.close();
+  rmSync(original.file);
+  entries.push({ type: "compaction", id: "c", parentId: "b", ...cp });
+  add("d", "failed attempt");
+  entries.push({ type: "context_edit", id: "e", parentId: "d", targetId: "d", replacement: null });
+  const r = new Runtime(ctx, c, access);
+  t.after(() => r.close());
+  const project = () =>
+    r.context({ messages: [{ role: "compactionSummary", summary: cp.summary }] } as any, ctx);
+  const job = r.kernel.run();
+  add("f", "new turn", "user");
+  assert.equal(project(), undefined);
+  assert.equal(aborted(), 1);
+  assert.ok(await job);
+  assert.equal(r.status(ctx).semanticLag, 1);
+  const result = project();
+  assert.match(JSON.stringify(result), /new turn/);
+  assert.equal(aborted(), 1);
+  assert.equal(r.status(ctx).recovering, false);
+  assert.equal(r.status(ctx).semanticLag, 1);
+  assert.equal(r.db.checkpoint(), undefined);
+});
+
+test("status keeps current diagnostic signals without stale import detail or internal data", async (t) => {
+  const { ctx } = harness(t);
+  const c = config();
+  const runtime = new Runtime(ctx, c, (await resolveAccess(ctx, c, new AbortController().signal))!);
+  t.after(() => runtime.close());
+  const state = runtime.status(ctx);
+  const report = formatStatus({
+    ...state,
+    projectGeneration: "x".repeat(64),
+    import: {
+      phase: "active",
+      processed: 2936,
+      inputDigest: "hidden",
+      lastRejection: "selectionTopic" as any,
+      repairs: 71,
+    },
+    main: { input: 50, cacheRead: 150, cacheWrite: 0, output: 15, cost: 0.125 },
+    worker: { input: 905188, output: 66456, cacheRead: 0, cacheWrite: 0, cost: 2.474936 },
+  });
+  assert.match(report, /PMK active · caught up/);
+  assert.match(report, /Project: active · 2,936 processed/);
+  assert.match(report, /Main: 200 in \/ 15 out · 75.0% cached/);
+  assert.match(report, /Worker: 905,188 in \/ 66,456 out · \$2.47/);
+  assert.doesNotMatch(report, /hidden|selectionTopic|71 repairs|xxxx|\{|0\/0 project|Checkpoints:/);
+  const failure = formatStatus({
+    ...state,
+    workerHealth: {
+      state: "open",
+      consecutiveFailures: 2,
+      lastFailure: "timeout",
+      retryAt: Date.now() + 600000,
+    },
+    import: { phase: "failed", failure: "timeout" },
+  });
+  assert.match(failure, /Worker open: timeout · probe on activity/);
+  assert.match(failure, /Import: failed \(timeout\)/);
+  assert.doesNotMatch(failure, /caught up/);
+});
+
 test("coverage before threshold or overflow; cancellation, failed and conflicting ownership do not confirm", async (t) => {
   const { ctx, pi, entries, add, compact } = harness(t);
   add("a", "alpha", "user");
@@ -699,9 +811,9 @@ test("worker reasoning alone applies to document imports without changing the ma
   t.after(() => events.session_shutdown());
   await commands["pmk:import"]("notes", ctx);
   await commands["pmk:status"]("", ctx);
-  const status = JSON.parse(notices.at(-1)!);
-  assert.equal(status.workerReasoning, "low");
-  assert.equal(status.import.phase, "active");
+  const status = notices.at(-1)!;
+  assert.match(status, /Worker: faux\/test \(reasoning: low\)/);
+  assert.match(status, /Project: active/);
   assert.deepEqual(calls, ["low"]);
   assert.equal(ctx.thinkingLevel, "high");
   assert.equal(ctx.model.maxTokens, 4096);
@@ -784,7 +896,7 @@ test("a mismatched session header prevents storage, reads, inference, tools and 
     assert.equal(await events.session_before_compact(compact(), ctx), undefined);
     await commands["pmk:import"]("", ctx);
     await commands["pmk:status"]("", ctx);
-    assert.equal(JSON.parse(notices.at(-1)!).active, false);
+    assert.match(notices.at(-1)!, /^PMK inactive/);
     assert.match(
       (await tools.pmk_recall("q", { query: "secret" }, null, null, ctx)).content[0].text,
       /unavailable/,
@@ -807,32 +919,31 @@ test("automatic interactive and headless startup respects model changes, exclusi
   };
   const status = async () => {
     await commands["pmk:status"]("", ctx);
-    return JSON.parse(notices.at(-1)!);
+    return notices.at(-1)!;
   };
   await events.session_start({}, ctx);
-  assert.equal((await status()).workerModel, "faux/test");
-  assert.equal((await status()).workerReasoning, "off");
-  assert.equal((await status()).evidenceCoverage, 1);
+  assert.match(await status(), /Worker: faux\/test \(reasoning: off\)/);
+  assert.match(await status(), /Memory: 1 entr/);
   const recall = async () =>
     (await tools.pmk_recall("q", { evidenceIds: ["s"] }, null, null, ctx)).content[0].text;
   assert.match(await recall(), /private marker/);
   await events.session_shutdown();
   ctx.hasUI = false;
   await events.session_start({}, ctx);
-  assert.equal((await status()).active, true);
+  assert.match(await status(), /^PMK active/);
   await commands["pmk:import"]("", ctx);
   assert.match(notices.at(-1)!, /import unavailable/);
   ctx.model = { ...ctx.model, provider: "other" };
   assert.match(await recall(), /unavailable/);
   await events.model_select({}, ctx);
-  assert.equal((await status()).workerModel, "other/test");
+  assert.match(await status(), /Worker: other\/test/);
   const file = join(agent, "pmk.json");
   writeFileSync(file, JSON.stringify({ worker: { model: "test/mini" } }));
   await events.model_select({}, ctx);
-  assert.equal((await status()).active, false);
+  assert.match(await status(), /^PMK inactive .*worker model unavailable/);
   ctx.modelRegistry.find = () => ({ ...ctx.model, provider: "test", id: "mini" });
   await events.model_select({}, ctx);
-  assert.equal((await status()).workerModel, "test/mini");
+  assert.match(await status(), /Worker: test\/mini/);
   ctx.model.baseUrl = "https://changed.invalid";
   assert.match(await recall(), /unavailable/);
   await events.model_select({}, ctx);
@@ -905,7 +1016,7 @@ test("busy store recovers automatically on later work", async (t) => {
   t.mock.timers.tick(60001);
   await events.before_agent_start({}, ctx);
   await commands["pmk:status"]("", ctx);
-  assert.equal(JSON.parse(notices.at(-1)!).active, true);
+  assert.match(notices.at(-1)!, /^PMK active/);
 });
 test("inaccessible database fails open for ordinary Pi, without exposure of content", async (t) => {
   const { agent, ctx, events, pi, notices } = harness(t);

@@ -23,12 +23,14 @@ import { NestedResults } from "./nested.js";
 import { headroom, RECALL_WRAP, SUMMARY_WRAP } from "./projection.js";
 import { cost, hash, toSource } from "./source.js";
 import { SqliteStore } from "./sqlite.js";
+import { formatStatus } from "./status.js";
 import { type FailureCode, type Worker, WorkerFailure } from "./worker.js";
 
 const marker = "pmk:recall:v1";
 const retryDelay = 60_000;
 const probeDelay = 15 * 60_000;
 const noRoom = "insufficient context headroom";
+const recoveryPending = "checkpoint recovery pending; allow catch-up";
 const anchorsBlocked = "protected user references unavailable or too large; review @anchors";
 const owner = (leaf: string | null, kept: string, summary: string) =>
   hash(JSON.stringify(["pmk/1", leaf, kept, summary]));
@@ -125,7 +127,8 @@ export class Runtime {
   private leaf: string | null = null;
   private owned?: string;
   private transient?: string;
-  private recovering = false;
+  // Last visible piece inherited on this branch, not a moving queue tail.
+  private recoveryThrough?: number;
   private candidate?: string;
   private draft?: string;
   private nextPressureCheck = 0;
@@ -210,6 +213,7 @@ export class Runtime {
     if (sm.getSessionId() !== this.db.session) throw Error("scope changed");
     const leaf = sm.getLeafId();
     if (!full && this.leaf === leaf) {
+      this.checkRecovery(ctx);
       // A later boundary handler may discard a draft without appending an entry.
       if (this.draft) {
         this.db.cancel(this.draft);
@@ -246,15 +250,27 @@ export class Runtime {
         this.totals.proactive++;
         this.totals.compactions++;
         this.post = true;
-        this.recovering = false;
       } else this.db.cancel(this.draft);
       this.draft = undefined;
     }
-    if (reset) {
-      this.nextPressureCheck = 0;
-      this.recovering = !!this.owned && !this.db.checkpoint();
+    if (reset) this.nextPressureCheck = 0;
+    const checkpoint = entries.findLast((e) => e.type === "compaction");
+    if (reset || checkpoint) {
+      this.recoveryThrough =
+        this.owned && checkpoint && this.db.checkpoint()?.confirmed !== checkpoint.id
+          ? this.db.recent(1, 0)[0]?.pos
+          : undefined;
     }
+    this.checkRecovery(ctx);
     this.kernel.advance();
+  }
+  // Applied jobs cover a contiguous visible prefix. Pi persists a new user
+  // message before requesting context, so waiting for an empty queue here
+  // would treat every new turn as unfinished checkpoint reconstruction.
+  private checkRecovery(ctx: Context) {
+    if (this.recoveryThrough !== undefined && (this.db.pending(1)[0]?.pos ?? Infinity) > this.recoveryThrough)
+      this.recoveryThrough = undefined;
+    if (this.recoveryThrough === undefined && this.contextIssue === recoveryPending) this.contextWarning(ctx);
   }
   async close() {
     if (this.closed) return;
@@ -358,6 +374,10 @@ export class Runtime {
     if (this.extraction) return this.extraction;
     if (automatic && this.workerFailures >= 2) return false;
     this.extraction = this.attempt(ctx, this.kernel, signal, force, () => this.kernel.metrics.calls)
+      .then((progress) => {
+        if (progress && !this.closed && this.recoveryThrough !== undefined) this.checkRecovery(ctx);
+        return progress;
+      })
       .catch(() => false)
       .finally(() => {
         this.extraction = undefined;
@@ -373,7 +393,8 @@ export class Runtime {
   private async maintainBatch(ctx: Context, automatic: boolean) {
     try {
       for (let i = 0; i < 4 && !this.blocked && !this.busy && this.active; i++) {
-        if (!(await this.extract(ctx, this.controller.signal, this.recovering, automatic))) return;
+        if (!(await this.extract(ctx, this.controller.signal, this.recoveryThrough !== undefined, automatic)))
+          return;
       }
       if (this.active && !this.blocked && !this.busy && !this.workerFailures && this.db.pending(1).length)
         this.schedule(ctx, 100);
@@ -583,18 +604,15 @@ export class Runtime {
     Object.assign(this.totals, estimate, { managed: 0, managedBudget: budget });
     // A fork or a missing sidecar can inherit a PMK checkpoint before its
     // evidence has been reprocessed. Never replace it with an empty frontier.
-    if (owned && this.recovering) {
-      if (this.db.pending(1).length) {
-        if (this.db.epoch || cost(this.owned!) + SUMMARY_WRAP > budget) {
-          this.contextWarning(ctx, "checkpoint recovery pending; allow catch-up");
-          ctx.abort();
-        } else {
-          this.contextWarning(ctx);
-          this.totals.managed = cost(this.owned!) + SUMMARY_WRAP;
-        }
-        return;
+    if (owned && this.recoveryThrough !== undefined) {
+      if (this.db.epoch || cost(this.owned!) + SUMMARY_WRAP > budget) {
+        this.contextWarning(ctx, recoveryPending);
+        ctx.abort();
+      } else {
+        this.contextWarning(ctx);
+        this.totals.managed = cost(this.owned!) + SUMMARY_WRAP;
       }
-      this.recovering = false;
+      return;
     }
     if (!owned && budget <= RECALL_WRAP) {
       this.contextWarning(ctx, `${noRoom}; optional recall skipped`);
@@ -684,6 +702,8 @@ export class Runtime {
       active: this.active && this.access.valid(ctx),
       conflict: this.otherOwner,
       paused: this.paused,
+      recovering: this.recoveryThrough !== undefined,
+      importing: this.blocked,
       import: inFlight ? { ...this.progress, inFlightMs: Date.now() - batch.startedAt } : this.progress,
       projectGeneration: this.project?.session,
       model: ctx.model?.id,
@@ -706,7 +726,13 @@ export class Runtime {
       metrics: this.kernel.metrics,
       reason: this.failure || this.contextIssue,
       contextIssue: this.contextIssue || null,
-      optionalRecall: this.active && !this.disableRecall && !this.workerFailures && !this.contextIssue,
+      optionalRecall:
+        this.active &&
+        !this.blocked &&
+        this.recoveryThrough === undefined &&
+        !this.disableRecall &&
+        !this.workerFailures &&
+        !this.contextIssue,
     };
   }
   private audience(ctx: Context) {
@@ -804,7 +830,7 @@ export class Runtime {
             ctx.ui.getEditorText?.().trim() === "/pmk:status"
           ) {
             ctx.ui.setEditorText("");
-            ctx.ui.notify(JSON.stringify(this.status(ctx)), "info");
+            ctx.ui.notify(formatStatus(this.status(ctx)), "info");
             return { consume: true };
           }
         });

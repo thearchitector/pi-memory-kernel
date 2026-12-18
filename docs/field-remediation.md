@@ -33,6 +33,12 @@ Used owner-only copies of the concluded session and databases (including availab
 
 Typecheck, Biome, build, **129/129** offline tests (none skipped), sample replay, scripted evaluation, stress, fault injection and `git diff --check` passed. The 100,000-event run completed 100 checkpoints, 800 jobs, zero final lag and a maximum 18,276 managed units. The 5,000-event fault run recovered all seven injected failures. `pnpm pack` produced 54 allowlisted files with byte-identical `dist/` output, without fixtures, sessions, local configuration or databases. `pnpm smoke` passed **1/1** after the sandbox restriction was removed. A clean production-only offline install loaded through Pi package discovery without installing Pi as a dependency. The local faux-provider session verified compaction with a preserved user constraint and an artifact registration and reverse lookup.
 
+## Resume follow-up
+
+A rebuilt index can have zero pending work but no local confirmation of a checkpoint inherited from Pi. The original recovery flag waited for an empty queue at context time, after Pi had already appended the next user message. The fix checks contiguous coverage against the inherited branch boundary on startup, reconciliation and completed worker jobs. The warning clears without requiring a new request. An incomplete reconstruction remains protected.
+
+A real Pi session using a faux provider reproduced the blocked first prompt before the fix and continued afterward with no manual compaction. In a separate offline check on a disposable copy of the rebuilt field index, the new prompt left one ordinary pending piece, preserved the header within the 2,000-unit pressure allowance and caused no abort or worker dispatch. No original session or index was modified in that check. The follow-up suite passed 133/133 tests plus packed smoke 1/1. The status command now renders current health and relevant counters rather than the entire diagnostic object.
+
 ## Release posture
 
 Offline engineering checks do not establish live task success, sustained cache reuse, repair costs, correct interpretation or a causal reduction in redundant work. A short supervised run with acceptance criteria is preferable to an unattended deployment. No live rerun, billing experiment, host-setting change or publication was performed.
