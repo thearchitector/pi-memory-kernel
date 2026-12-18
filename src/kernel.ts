@@ -1,12 +1,14 @@
 import { z } from "zod";
 import { type ArtifactReceipt, cues, evidenceId, identity } from "./artifacts.js";
+import { contextEvidence, review } from "./association.js";
 import type { Config } from "./config.js";
 import type { Job, MemoryStore, Piece, RecordVersion } from "./contract.js";
+import type { DocumentExtraction } from "./documents.js";
 import { descriptor, type Projection, project, ref, terms } from "./projection.js";
 import { cost, hash, idSchema, short } from "./source.js";
 import {
+  abortable,
   type FailureCode,
-  instruction,
   limits,
   pack,
   protocol,
@@ -37,6 +39,8 @@ export interface Item {
   topics?: string[];
   evidence?: string[];
   revision?: string;
+  projectEvidence?: string[];
+  projectSupport?: ReturnType<typeof review>;
   artifacts?: (ArtifactReceipt & { linkId: string; registeredAt: string; superseded: boolean })[];
   origin?: import("./source.js").Origin;
 }
@@ -58,13 +62,6 @@ export function signalNeeded(parts: Piece[], threshold: number) {
     parts.reduce((n, p) => n + cost(p.text), 0) >= threshold
   );
 }
-const abortable = <T>(promise: Promise<T>, signal: AbortSignal) =>
-  new Promise<T>((resolve, reject) => {
-    signal.throwIfAborted();
-    const abort = () => reject(Error("aborted"));
-    signal.addEventListener("abort", abort, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-  });
 export class Kernel {
   readonly metrics = {
     calls: 0,
@@ -89,6 +86,7 @@ export class Kernel {
   private cache?: { key: string; expires: number; value: Projection };
   private turn = 0;
   private focus = "";
+  private focusGeneration = -1;
   private recent = new Set<string>();
   private matches: string[] = [];
   private artifactFocus(text: string) {
@@ -99,7 +97,9 @@ export class Kernel {
   private recovery?: { generation: number; through: number; limit: number };
   private stop = new AbortController();
   private library?: MemoryStore;
-  attach(library?: MemoryStore) {
+  private lookupHints?: (id: string) => string[];
+  attach(library?: MemoryStore, lookupHints?: (id: string) => string[]) {
+    this.lookupHints = lookupHints;
     this.library = library;
     this.focus = "";
     this.reset();
@@ -109,6 +109,7 @@ export class Kernel {
     readonly cfg: Config,
     readonly worker: Worker,
     readonly importing = false,
+    private documents?: DocumentExtraction,
   ) {}
   reset() {
     this.cache = undefined;
@@ -130,7 +131,7 @@ export class Kernel {
     if (this.inflight) return this.inflight;
     const sig = AbortSignal.any([
       this.stop.signal,
-      AbortSignal.timeout(this.cfg.workerTimeoutMs),
+      AbortSignal.timeout(this.cfg.workerTimeoutMs * (this.documents ? 4 : 1)),
       ...(signal ? [signal] : []),
     ]);
     this.inflight = this.extract(sig, force, repair).finally(() => {
@@ -146,6 +147,18 @@ export class Kernel {
       c = this.cfg,
       m = this.metrics;
     signal.throwIfAborted();
+    if (this.documents) {
+      if (!db.pending(1).length) return false;
+      const start = performance.now();
+      try {
+        return await this.documents.run(db, signal, repair, m);
+      } catch (e) {
+        m.failed++;
+        throw e;
+      } finally {
+        m.workerMs += performance.now() - start;
+      }
+    }
     const recovery = this.recovery;
     let pending = db.pending(128);
     if (recovery) {
@@ -174,10 +187,12 @@ export class Kernel {
       { input, output } = limits(this.worker, c);
     const query = terms(parts[0].text).slice(0, 4).join(" ");
     const related = [
-      ...db.records({ frontier: true, limit: 4 }),
+      ...(query ? db.records({ query, frontier: true, limit: 2 }) : []),
+      ...db.records({ frontier: true, limit: 3 }),
       ...(query ? db.records({ query, limit: 8 }) : []),
       ...db.records({ limit: 3 }),
     ];
+    const library = !this.importing ? this.library : undefined;
     const b = pack(
       input,
       output,
@@ -190,12 +205,21 @@ export class Kernel {
         ).values(),
       ],
       db.anchors(4),
+      library && {
+        library,
+        select: (events) => {
+          const end = events.at(-1)!;
+          const query = terms(`${end.text} ${events[0].text}`).slice(0, 6);
+          const hints = this.lookupHints ? db.preceding(end.id).flatMap(this.lookupHints) : [];
+          return { query, pieces: contextEvidence(library, events, query, hints) };
+        },
+      },
     );
     let j: Job;
     try {
       j = db.begin(
         b.parts,
-        `${this.worker.name}@${c.worker.reasoning}:${protocol}:${hash(instruction).slice(0, 12)}`,
+        `${this.worker.name}@${c.worker.reasoning}:${protocol}:${hash(b.prompt).slice(0, 12)}`,
       );
     } catch {
       throw new WorkerFailure("job");
@@ -226,6 +250,7 @@ export class Kernel {
       }
       signal.throwIfAborted();
       stage = "commit";
+      if (!this.importing && this.library !== library) throw new WorkerFailure("aborted");
       db.apply(j, b.parts, records);
       m.invalidated += records.filter(
         (r) => r.operation === "SUPERSEDE" || r.operation === "CONTRADICT",
@@ -277,6 +302,7 @@ export class Kernel {
       next = terms(now);
     if (
       !this.focus ||
+      this.focusGeneration !== this.db.generation ||
       JSON.stringify(matches) !== JSON.stringify(this.matches) ||
       items[0]?.role === "user" ||
       now.split(" ", 1)[0] !== this.focus.split(" ", 1)[0] ||
@@ -287,34 +313,44 @@ export class Kernel {
       this.focus = now;
       this.reset();
     }
+    this.focusGeneration = this.db.generation;
     this.matches = matches;
     this.recent = new Set(items.slice(0, 2).map((p) => p.id));
   }
-  project(budget = this.cfg.managedMaxTokens, focus?: string, hasSummary = true) {
+  project(budget = this.cfg.managedMaxTokens, focus?: string, hasSummary = true, protectedOnly = false) {
     const start = performance.now(),
       m = this.metrics,
       c = this.cfg;
-    if (focus === undefined && !this.focus) {
-      const items = this.db.focus();
-      this.focus = descriptor(items, this.db.records({ frontier: true, limit: 3 }));
-      this.matches = this.artifactFocus(
-        items
-          .slice(0, 2)
-          .map((p) => p.text)
-          .join(" "),
-      );
-    }
+    // The lease key alone cannot fence stale query terms after an edit.
+    if (focus === undefined && (!this.focus || this.focusGeneration !== this.db.generation)) this.advance();
     const q = short(focus ?? this.focus, 1024);
-    const key = [this.db.generation, this.db.policy, budget, hasSummary, focus === undefined, hash(q)].join(
-      ":",
-    );
+    const key = [
+      this.db.generation,
+      this.db.policy,
+      budget,
+      hasSummary,
+      protectedOnly,
+      focus === undefined,
+      hash(q),
+    ].join(":");
     if (this.cache?.key === key && this.cache.expires > this.turn && this.cache.value.used <= budget) {
       m.hits++;
       m.reuseMs += performance.now() - start;
       return this.cache.value;
     }
     const matches = focus === undefined ? this.matches : this.artifactFocus(q);
-    const value = project(this.db, c, budget, q, this.recent, hasSummary, this.library, matches);
+    const value = project(
+      this.db,
+      c,
+      budget,
+      q,
+      this.recent,
+      hasSummary,
+      this.library,
+      matches,
+      protectedOnly,
+      focus === undefined,
+    );
     this.reset();
     m.refreshes++;
     m.lastFocus = hash(q).slice(0, 12);
@@ -373,6 +409,9 @@ export class Kernel {
       status: scope === "project" ? `historical ${r.status}` : r.status,
       ...attribution(r.evidence[0].id),
       revision: r.rev,
+      ...(r.project
+        ? { projectEvidence: r.project.refs.map(ref), projectSupport: review(r, this.library) }
+        : {}),
     });
     let rows: Item[] = [];
     let mixed = false;

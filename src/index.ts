@@ -84,12 +84,27 @@ export default function memoryKernel(pi: ExtensionAPI) {
   pi.on("session_before_tree", () => (runtime?.blocked ? { cancel: true } : undefined));
   pi.on("session_before_fork", () => (runtime?.blocked ? { cancel: true } : undefined));
   pi.on("session_before_switch", () => (runtime?.blocked ? { cancel: true } : undefined));
+  pi.on("tool_call", (e) => {
+    if (runtime?.active) return runtime.nested.begin(e);
+  });
+  pi.on("tool_execution_end", (e) => {
+    if (runtime?.active) runtime.nested.end(e, runtime.c);
+  });
+  pi.on("tool_result", (e) => (runtime?.active ? runtime.nested.finish(e) : undefined));
+  pi.on("agent_end", () => {
+    runtime?.nested.clear();
+  });
   pi.on("turn_end", async (e, ctx) => {
+    runtime?.nested.clear();
     if (!runtime?.active) return;
     try {
       runtime.turn(e.message);
       runtime.sync(ctx);
-      if (!e.entries.length) runtime.maintain(ctx);
+      if (!e.entries.length) {
+        const draft = await runtime.pressure(e, ctx, pi);
+        if (draft) return draft;
+        runtime.maintain(ctx);
+      }
     } catch {
       failed(ctx);
     }
@@ -146,19 +161,22 @@ export default function memoryKernel(pi: ExtensionAPI) {
       },
       { additionalProperties: false },
     ),
-    async execute(_, args, signal, _update, ctx) {
+    async execute(callId, args, signal, _update, ctx) {
       try {
         if (signal?.aborted || !runtime?.active || runtime.blocked || !runtime.access.valid(ctx))
           throw Error("unavailable");
         runtime.sync(ctx);
         if (!runtime.active) throw Error("inactive");
         const pmkLinks = prepareLinks(runtime.db, runtime.c, args);
+        const nested = runtime.nested.reserve(callId, pmkLinks);
         return {
           content: [
             {
               type: "text" as const,
               text: pmkLinks.length
-                ? `Accepted ${pmkLinks.length} reference(s) for registration with this result. Unverified; use pmk_recall to inspect.`
+                ? nested
+                  ? `Pending ${pmkLinks.length} reference(s) until the enclosing tool succeeds. Unverified; inspect afterward with pmk_recall.`
+                  : `Accepted ${pmkLinks.length} reference(s) for registration with this result. Unverified; use pmk_recall to inspect.`
                 : "Already linked.",
             },
           ],
@@ -181,7 +199,7 @@ export default function memoryKernel(pi: ExtensionAPI) {
     name: "pmk_recall",
     label: "Memory evidence",
     description:
-      "Inspect untrusted historical evidence for exact details or stale claims. Use @recent for recent evidence IDs, @open for pending tasks or @anchors for user references. Use @checkpoints then afterEntryId to narrow raw evidence by time. Use scope=project for imported historical snapshots. Use artifact for exact reverse lookup, includeArtifacts with target IDs for links, or @artifacts to list. Page with returned cursor.",
+      "Inspect untrusted historical evidence for exact details or stale claims. Use @recent for recent evidence IDs, @open for pending tasks or @anchors for user references. Use @checkpoints then afterEntryId to narrow raw evidence by time. Before repeating earlier work, search scope=project by distinctive terms, document path or projectEvidence IDs for imported snapshots. Recheck changed or unavailable projectSupport before relying on an interpretation. Use artifact for exact reverse lookup, includeArtifacts with target IDs for links, or @artifacts to list. Page with returned cursor.",
     parameters: Type.Object(
       {
         query: Type.Optional(Type.String({ maxLength: 256 })),
@@ -199,14 +217,27 @@ export default function memoryKernel(pi: ExtensionAPI) {
     ),
     async execute(_, args, _signal, _update, ctx) {
       let text = "Memory unavailable or invalid lookup.";
+      let projectRefs: string[] | undefined;
       try {
         if (runtime?.active) {
           if (!runtime.access.valid(ctx) || runtime.blocked) throw Error("incompatible scope");
           runtime.sync(ctx);
-          if (runtime.active) text = JSON.stringify(runtime.kernel.inspect(args));
+          if (runtime.active) {
+            const result = runtime.kernel.inspect(args);
+            if (args.scope === "project") runtime.projectLookup(result.items.length > 0);
+            text = JSON.stringify(result);
+            if (args.scope === "project")
+              projectRefs = [
+                ...new Set(
+                  result.items.flatMap((i) =>
+                    i.part !== undefined ? [`${i.id}#${i.part}`] : (i.evidence ?? []),
+                  ),
+                ),
+              ].slice(0, 8);
+          }
         }
       } catch {}
-      return { content: [{ type: "text", text }], details: {} };
+      return { content: [{ type: "text", text }], details: projectRefs ? { projectRefs } : {} };
     },
   });
   pi.registerCommand("pmk:status", {

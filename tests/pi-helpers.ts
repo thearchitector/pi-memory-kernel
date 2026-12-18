@@ -15,6 +15,7 @@ import {
   createAgentSessionFromServices,
   createAgentSessionRuntime,
   createAgentSessionServices,
+  createCodemodeExtension,
   type ExtensionFactory,
   ModelRuntime,
   SessionManager,
@@ -39,6 +40,8 @@ export async function fixture(
     keep?: number;
     auto?: boolean;
     registryWorker?: boolean;
+    codemode?: boolean;
+    window?: number;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "pmk-pi-"));
@@ -61,7 +64,7 @@ export async function fixture(
   writeFileSync(join(cwd, "beta"), `beta sample ${"y".repeat(1024)}`);
   const faux = fauxProvider({
     models: [
-      { id: "large", contextWindow: 128000, maxTokens: 4096 },
+      { id: "large", contextWindow: options.window ?? 128000, maxTokens: 4096 },
       { id: "small", contextWindow: 4096, maxTokens: 512 },
     ],
   });
@@ -120,7 +123,9 @@ export async function fixture(
           noSkills: true,
           noThemes: true,
           noContextFiles: true,
-          extensionFactories,
+          extensionFactories: options.codemode
+            ? [createCodemodeExtension(), ...extensionFactories]
+            : extensionFactories,
           systemPrompt: "Offline test system",
         },
       });
@@ -129,7 +134,7 @@ export async function fixture(
         sessionManager,
         sessionStartEvent,
         model: faux.getModel(),
-        tools: ["read", "pmk_recall", "pmk_link"],
+        tools: ["read", "pmk_recall", "pmk_link", ...(options.codemode ? ["codemode"] : [])],
       });
       assert.deepEqual(result.extensionsResult.errors, []);
       return { ...result, services, diagnostics: services.diagnostics };

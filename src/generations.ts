@@ -18,6 +18,23 @@ export type Progress = {
     | "failed";
   generation?: string;
   indexed?: number;
+  processed?: number;
+  repairs?: number;
+  reductions?: number;
+  pieceLimit?: number;
+  retry?: { pieces: number; reason: FailureCode };
+  lastRejection?: FailureCode;
+  batch?: {
+    slots: number;
+    passages: number;
+    pieces: number;
+    inputBytes: number;
+    outputMaxBytes: number;
+    startedAt: number;
+    elapsedMs?: number;
+    responseBytes?: number;
+    failure?: FailureCode;
+  };
   total?: number;
   calls?: number;
   reused?: number;

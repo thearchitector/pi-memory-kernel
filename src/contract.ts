@@ -26,6 +26,7 @@ export type RecordVersion = {
   topics: string[];
   status: Status;
   evidence: Ref[];
+  project?: { snapshot: string; refs: Ref[]; neighborhood: string };
   deps: string[];
   operation: string;
   job: string;
@@ -45,6 +46,7 @@ export type Job = {
 export type Checkpoint = { key: string; leaf: string; kept: string; summary: string; confirmed?: string };
 export type Search = {
   query?: string;
+  phrase?: boolean;
   historical?: boolean;
   afterEntryId?: string;
   limit: number;
@@ -66,6 +68,7 @@ export interface MemoryStore {
   pending(limit: number): Piece[];
   focus(): Piece[];
   recent(limit: number, offset: number): Piece[];
+  preceding(id: string): string[];
   anchors(limit: number, offset?: number): Piece[];
   anchorRuns(limit: number): (Piece & { repeats: number })[];
   evidence(id: string, part?: number, digest?: string): Piece | undefined;

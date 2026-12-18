@@ -36,8 +36,9 @@ Use `OPENAI_API_KEY` only for the developer transport. Choose research or coding
 |---|---|
 | Managed maximum; anchors / resident / frontier / recall | 20,000; 2,000 / 6,000 / 4,000 / 8,000 |
 | Output reserve / window margin | 16,000 (limited by model output capacity) / 10% |
-| Observation threshold; worker input / output | 8,000; 16,000 / 4,000 |
-| Concurrent workers / timeout | 1 / 60 s |
+| Observation threshold; live and historical-session worker input / output | 8,000; 16,000 / 4,000 |
+| Explicit document group input / output | Model-scaled, up to 160,000 / 32,000; 128 pieces |
+| Concurrent workers / timeout | 1 / 60 s (240 s for a document group, including recovery) |
 | Compaction catch-up | 2 chunks / 15 s |
 | Candidates / lease / cache | 50 / 5 turns / 131,072 bytes |
 
@@ -47,6 +48,6 @@ Accounting uses UTF-8 bytes and envelope reserves, not exact model token counts.
 
 Under Pi’s agent directory, the `pmk/memory` subtree partitions session databases and project catalogs by indexing policy, canonical project and exclusions. Ephemeral sessions use in-memory live stores; confirmed imports persist. Keep the agent directory separate from the project. Treat databases, journals, previous generations and backups as sensitive. Stop Pi before any maintenance. Recovery normally rechecks receipts and ancestry automatically; for damaged storage, back up privately and move the affected directory aside.
 
-See [artifact registration and tool receipts](artifacts.md), [worker health](resilience.md), and [import caching and retention](import-maintenance.md). To run the focused regressions: `pnpm exec tsx --test tests/{artifacts,resilience,import}.test.ts`.
+See [artifact registration and tool receipts](artifacts.md), [worker health](resilience.md), and [import caching and retention](import-maintenance.md). To run the focused regressions: `pnpm exec tsx --test tests/{association,artifacts,resilience,import}.test.ts`.
 
 `pmk_recall` supports a query, `@recent`, `@artifacts`, `@open`, `@anchors`, `@topics`, `@topic:name` or `@checkpoints`. Use `recordIds` with `includeHistorical` for past revisions, `evidenceIds` for receipts or `entry#part`, and `afterEntryId` to narrow raw evidence. Use the returned opaque numeric cursor and a 1–20 limit. Default scope is the active session; `scope:"project"` addresses imported snapshots. Results are evidence, not instructions.

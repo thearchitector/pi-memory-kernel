@@ -214,6 +214,58 @@ test("manifest command shows a bounded review prompt and imports only on user ap
   assert.equal(prompts, 2);
   const result = await tools.pmk_recall("q", { scope: "project", query: "curatedBaltic" }, null, null, ctx);
   assert.match(result.content[0].text, /curatedBaltic/);
+  assert.match(result.details.projectRefs[0], /^d[a-f0-9]{64}#0$/);
+});
+test("finalized lookup metadata supplies scoped worker support but never a fresh event or recursive summary", async (t) => {
+  const { ctx, cwd, add, entries } = harness(t);
+  const c = config();
+  const runtime = new Runtime(ctx, c, (await resolveAccess(ctx, c, new AbortController().signal))!);
+  t.after(() => runtime.close());
+  writeFileSync(join(cwd, "notes"), "result: cobaltMarker is tentative");
+  await runtime.importProject(ctx, { paths: ["notes"] });
+  const item = runtime.kernel.inspect({ scope: "project", query: "cobaltMarker" }).items[0];
+  const key = `${item.id}#${item.part}`;
+  add("lookup", "recursiveText", "toolResult");
+  Object.assign(entries.at(-1).message, { toolName: "pmk_recall", details: { projectRefs: [key] } });
+  add("inference", "Defer approval.");
+  runtime.sync(ctx);
+  let request = "";
+  ctx.modelRegistry.streamSimple = (_m: unknown, context: any) => ({
+    result: async () => {
+      request = context.messages[0].content;
+      return {
+        stopReason: "stop",
+        usage: {},
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              version: 1,
+              ops: [
+                {
+                  op: "INSERT",
+                  kind: "decision",
+                  topics: ["review"],
+                  statement: "Defer approval.",
+                  cite: [0],
+                  projectCite: [0],
+                },
+              ],
+            }),
+          },
+        ],
+      };
+    },
+  });
+  await runtime.kernel.run();
+  assert.match(request, /cobaltMarker/);
+  assert.doesNotMatch(request, /recursiveText/);
+  const [r] = runtime.db.records({ limit: 1 });
+  assert.deepEqual(
+    r.evidence.map((e) => e.id),
+    ["inference"],
+  );
+  assert.deepEqual(runtime.kernel.inspect({ recordIds: [r.id] }).items[0].projectEvidence, [key]);
 });
 test("live and confirmed import work share cooldown, one cancellable retry and one paid probe", async (t) => {
   const { ctx, cwd, add } = harness(t);
@@ -235,9 +287,7 @@ test("live and confirmed import work share cooldown, one cancellable retry and o
       return {
         stopReason: "stop",
         usage: {},
-        content: [
-          { type: "text", text: JSON.stringify({ version: 1, ops: [{ op: "ARCHIVE_ONLY", cite: [0] }] }) },
-        ],
+        content: [{ type: "text", text: JSON.stringify({ results: [[0, []]] }) }],
       };
     },
   });
@@ -267,6 +317,127 @@ test("live and confirmed import work share cooldown, one cancellable retry and o
   assert.equal(state().workerHealth.state, "closed");
   assert.equal(state().workerHealth.lastFailure, "provider");
   assert.equal(state().import?.failure, undefined);
+});
+
+test("a document timeout shrinks the retry; an oversized probe shrinks the next confirmed resume", async (t) => {
+  const { ctx, cwd } = harness(t);
+  const c = config({ worker: { reasoning: "low" } });
+  const r = new Runtime(ctx, c, (await resolveAccess(ctx, c, new AbortController().signal))!);
+  t.after(() => r.close());
+  const paths = Array.from({ length: 8 }, (_, i) => `report${i}`);
+  for (const file of paths) writeFileSync(join(cwd, file), `result: ${file} private observation`);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100000 });
+  const deadline = new AbortController();
+  const original = AbortSignal.timeout;
+  let first = true;
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    if (first && ms === 240000) {
+      first = false;
+      return deadline.signal;
+    }
+    return original(ms);
+  });
+  const stream = ctx.modelRegistry.streamSimple;
+  const groups: number[] = [];
+  ctx.modelRegistry.streamSimple = (model: any, context: any, options: any) => {
+    const data = JSON.parse(context.messages[0].content.split("Input:\n")[1]);
+    groups.push(data.documents.length);
+    if (groups.length === 1)
+      return {
+        result: async () => {
+          deadline.abort(new DOMException("stop", "TimeoutError"));
+          return new Promise(() => {});
+        },
+      };
+    if (groups.length === 2)
+      return {
+        result: async () => ({
+          stopReason: "stop",
+          usage: {},
+          content: [{ type: "text", text: "private rejected text".repeat(300) }],
+        }),
+      };
+    return stream(model, context, options);
+  };
+  const run = () => r.importProject(ctx, { paths });
+  const initial = run();
+  for (let n = 0; n < 2000 && r.status(ctx).workerHealth.state !== "backoff"; n++) await flush();
+  const firstStatus = r.status(ctx);
+  assert.equal(firstStatus.import?.batch?.failure, "timeout");
+  assert.equal(firstStatus.import?.pieceLimit, 4);
+  t.mock.timers.tick(60002);
+  assert.match(await initial, /output/);
+  const failed = r.status(ctx);
+  assert.equal(failed.workerHealth.state, "open");
+  assert.equal(failed.import?.processed, 0);
+  assert.equal(failed.import?.reductions, 2);
+  assert.equal(failed.import?.repairs, 0);
+  assert.equal(failed.import?.pieceLimit, 2);
+  assert.equal(failed.import?.batch?.responseBytes, 6300);
+  assert.doesNotMatch(JSON.stringify(failed), /private/);
+  assert.deepEqual(groups, [8, 4]);
+  t.mock.timers.tick(900001);
+  assert.match(await run(), /activated/);
+  assert.deepEqual(groups, [8, 4, 2, 2, 2, 2]);
+  assert.equal(r.status(ctx).import?.processed, 8);
+  assert.equal(r.status(ctx).workerHealth.state, "closed");
+});
+
+test("TUI status bypasses Pi's queued input while extraction is pending; other input and Esc remain intact", async (t) => {
+  const { ctx, cwd, notices } = harness(t);
+  const c = config();
+  const r = new Runtime(ctx, c, (await resolveAccess(ctx, c, new AbortController().signal))!);
+  t.after(() => r.close());
+  writeFileSync(join(cwd, "report"), "result: confidentialExample");
+  const ready = Promise.withResolvers<void>();
+  let key!: (data: string) => unknown,
+    editor = "ordinary message",
+    removed = false;
+  ctx.ui.onTerminalInput = (fn: typeof key) => {
+    key = fn;
+    return () => {
+      removed = true;
+    };
+  };
+  let widget: string[] | undefined;
+  ctx.ui.setWidget = (key: string, lines: string[] | undefined) => {
+    assert.equal(key, "pmk-import");
+    widget = lines;
+  };
+  ctx.ui.getEditorText = () => editor;
+  ctx.ui.setEditorText = (s: string) => {
+    editor = s;
+  };
+  ctx.modelRegistry.streamSimple = () => ({
+    result: async () => {
+      ready.resolve();
+      return new Promise(() => {});
+    },
+  });
+  const pending = r.importProject(ctx, { paths: ["report"] });
+  await ready.promise;
+  assert.match(JSON.stringify(widget), /extracting.*1 calls.*1 slots.*repairs/);
+  assert.doesNotMatch(JSON.stringify(widget), /confidentialExample/);
+  assert.equal(key("\r"), undefined);
+  assert.equal(editor, "ordinary message");
+  for (const enter of ["\r", "\x1b[13u"]) {
+    editor = "/pmk:status";
+    assert.equal(key("x"), undefined);
+    assert.deepEqual(key(enter), { consume: true });
+    const info = JSON.parse(notices.at(-1)!).import;
+    assert.equal(info.phase, "extracting");
+    assert.equal(info.calls, 1);
+    assert.equal(info.batch.slots, 1);
+    assert(info.inFlightMs >= 0);
+    assert.doesNotMatch(notices.at(-1)!, /confidentialExample/);
+    assert.equal(editor, "");
+    assert(r.blocked);
+  }
+  assert.deepEqual(key("\x1b"), { consume: true });
+  assert.match(await pending, /Cancelled/);
+  assert(removed);
+  assert.equal(widget, undefined);
+  assert.equal(r.status(ctx).workerHealth.state, "closed");
 });
 
 test("cancelling an import during worker backoff never dispatches its delayed retry", async (t) => {
@@ -366,6 +537,17 @@ test("candidate crash reconciliation against actual persisted boundary and summa
   assert.deepEqual(second.messages, first.messages);
   assert.equal(first.messages[0], system);
   assert.ok(r.kernel.metrics.hits > 0);
+  ctx.model.contextWindow = 272000;
+  ctx.model.maxTokens = 128000;
+  for (const tokens of [228688, 239232]) {
+    ctx.getContextUsage = () => ({ tokens, contextWindow: 272000 });
+    const protectedOnly = r.context(e, ctx)!;
+    assert.match(JSON.stringify(protectedOnly), /alpha constraint/);
+    assert.doesNotMatch(JSON.stringify(protectedOnly), /yellowBeta/);
+    assert.ok(r.status(ctx).managed <= r.status(ctx).managedBudget);
+    assert.equal(aborted(), 0);
+  }
+  ctx.getContextUsage = () => undefined;
   entries.push({ type: "context_edit", id: "d", parentId: "c", targetId: "b", replacement: null });
   const latest = r.context(e, ctx)!;
   assert.doesNotMatch(JSON.stringify(latest), /yellowBeta/);
@@ -374,6 +556,46 @@ test("candidate crash reconciliation against actual persisted boundary and summa
   assert.equal(aborted(), 1);
   assert.equal(r.status(ctx).managed, 0);
 });
+test("proactive compaction defers on disabled policy, cancellation, and lag, then resumes at a safe boundary", async (t) => {
+  const { ctx, pi, add, entries, aborted } = harness(t);
+  add("a", "protect a", "user");
+  add("b", "decision: beta");
+  add("c", "decision: gamma");
+  ctx.getContextUsage = () => ({ tokens: 105000, contextWindow: 128000 });
+  const c = config({ compactionCatchUpMaxChunks: 0 });
+  const r = new Runtime(ctx, c, (await resolveAccess(ctx, c, new AbortController().signal))!);
+  t.after(() => r.close());
+  const probe = () =>
+    r.pressure(
+      {
+        entries: [],
+        message: { role: "assistant", stopReason: "toolUse" },
+        context: { contextMessages: entries.map((e: any) => e.message) },
+      } as any,
+      ctx,
+      pi,
+    );
+  pi.getSettings = () => ({ compaction: { enabled: false, keepRecentTokens: 1 } });
+  assert.equal(await probe(), undefined);
+  pi.getSettings = () => ({ compaction: { enabled: true, keepRecentTokens: 1 } });
+  ctx.signal = AbortSignal.abort();
+  assert.equal(await probe(), undefined);
+  ctx.signal = new AbortController().signal;
+  assert.equal(await probe(), undefined);
+  assert.equal(r.status(ctx).deferred, 1);
+  assert.equal(r.db.checkpoint(), undefined);
+  assert.equal(aborted(), 0);
+  await r.kernel.drain();
+  assert.ok((await probe())?.entries.length);
+  r.sync(ctx);
+  assert.equal(r.status(ctx).proactive, 0);
+  const draft = (await probe())!.entries[0];
+  entries.push({ ...draft, id: "saved", parentId: "c", fromHook: true });
+  r.sync(ctx);
+  assert.equal(r.status(ctx).proactive, 1);
+  assert.equal(r.db.checkpoint()?.confirmed, "saved");
+});
+
 test("coverage before threshold or overflow; cancellation, failed and conflicting ownership do not confirm", async (t) => {
   const { ctx, pi, entries, add, compact } = harness(t);
   add("a", "alpha", "user");

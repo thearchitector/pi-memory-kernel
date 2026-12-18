@@ -14,7 +14,7 @@ CREATE TABLE path(pos INTEGER PRIMARY KEY,id TEXT UNIQUE REFERENCES source);
 CREATE TABLE live(n INTEGER PRIMARY KEY,pid INTEGER UNIQUE REFERENCES piece,id TEXT REFERENCES source,role TEXT);
 CREATE INDEX roles ON live(role,n); CREATE INDEX live_id ON live(id);
 CREATE TABLE job(k TEXT PRIMARY KEY,prev TEXT,epoch TEXT,start INTEGER,end INTEGER,cutoff TEXT REFERENCES source,model TEXT,attempt INTEGER,status TEXT,created INTEGER,receipt TEXT);
-CREATE INDEX chain ON job(epoch,prev,status);
+CREATE INDEX chain ON job(prev,status,epoch);
 CREATE TABLE applied(n INTEGER PRIMARY KEY,k TEXT UNIQUE REFERENCES job);
 CREATE TABLE version(v INTEGER PRIMARY KEY,r TEXT,rev TEXT UNIQUE,k TEXT REFERENCES job,data TEXT,body TEXT,open INTEGER,status TEXT);
 CREATE INDEX byJob ON version(k); CREATE INDEX revisions ON version(r,v);
@@ -66,8 +66,10 @@ const checked = (piece: Piece) => {
   return piece;
 };
 const bound = (n: number) => Math.min(256, Math.max(1, Math.floor(n)));
-function match(q: string) {
-  return [...new Set(q.match(/[\p{L}\p{N}]+/gu))]
+function match(q: string, phrase = false) {
+  const tokens = q.match(/[\p{L}\p{N}]+/gu) ?? [];
+  if (phrase) return tokens.length ? `"${tokens.slice(0, 32).join(" ")}"` : "";
+  return [...new Set(tokens)]
     .slice(0, 12)
     .map((t) => `"${t.slice(0, 96)}"`)
     .join(" OR ");
@@ -262,6 +264,7 @@ export class SqliteStore implements MemoryStore {
         lane = this.origin(String(row.cutoff))?.session;
       if (
         !lane ||
+        r.project ||
         !r.evidence.length ||
         r.evidence.some((ref) => {
           const p = this.evidence(ref.id, ref.part, ref.digest);
@@ -364,9 +367,16 @@ export class SqliteStore implements MemoryStore {
       if (!existing && s.links?.length) this.storeLinks(s);
       if (s.target) {
         this.bump();
-        this.db.exec(
-          "UPDATE job SET status='retry' WHERE status='running';DELETE FROM applied;DELETE FROM head",
-        );
+        // Fence every lease, but an edit cannot affect a job that ended
+        // before its target. Keep that entire prefix, including original
+        // record/revision IDs. Roll back the *whole* crossing transaction.
+        this.db.exec("UPDATE job SET status='retry' WHERE status='running'");
+        const cut = this.one("SELECT pos*1000000 n FROM path WHERE id=?", s.target).n;
+        if (this.cursor.n >= cut) {
+          this.run("DELETE FROM applied WHERE n>=?", cut);
+          this.db.exec(`DELETE FROM head;
+            INSERT INTO head SELECT r,max(v),open FROM version JOIN applied USING(k) GROUP BY r`);
+        }
       }
       if (existing) {
         this.restore();
@@ -516,9 +526,15 @@ export class SqliteStore implements MemoryStore {
     let cur = this.cursor;
     for (;;) {
       const j = this.one(
-        `SELECT j.end n,j.k FROM job j JOIN live l ON l.n=j.end AND l.id=j.cutoff WHERE epoch=? AND prev=? AND status='done' ORDER BY j.end DESC,j.k LIMIT 1`,
-        epoch,
+        `SELECT j.end n,j.k FROM job j JOIN live l ON l.n=j.end AND l.id=j.cutoff
+         LEFT JOIN edits own ON own.id=j.epoch
+         WHERE j.prev=? AND j.status='done' AND (j.epoch=? OR (
+           (j.epoch='' OR own.id IS NOT NULL) AND NOT EXISTS (
+             SELECT 1 FROM edits x JOIN path t ON t.id=x.target
+             WHERE x.pos>coalesce(own.pos,0) AND t.pos*1000000<=j.end)))
+         ORDER BY coalesce(own.pos,0) DESC,j.end DESC,j.k LIMIT 1`,
         cur.k,
+        epoch,
       );
       if (!j) break;
       this.install(j.n, j.k);
@@ -536,6 +552,15 @@ export class SqliteStore implements MemoryStore {
       bound(limit),
     ).map(checked);
   }
+  // Narrow lookup hints to the immediate visible ancestry of the worker
+  // cutoff. Never follow a pointer through a context edit or into the future.
+  preceding(id: string) {
+    return this.all(
+      `SELECT id FROM path WHERE pos < (SELECT pos FROM path WHERE id=?)
+      AND NOT EXISTS (SELECT 1 FROM edits WHERE target=path.id) ORDER BY pos DESC LIMIT 8`,
+      id,
+    ).map((r) => String(r.id));
+  }
   recent(limit: number, offset: number) {
     return this.all(
       `SELECT ${cols} FROM live l JOIN piece p USING(pid) ORDER BY l.n DESC LIMIT ? OFFSET ?`,
@@ -544,7 +569,16 @@ export class SqliteStore implements MemoryStore {
     ).map(checked);
   }
   focus(): Piece[] {
-    return this.recent(5, 0).concat(
+    // Keep an assistant cue even when a single long result occupies all
+    // five recent pieces. The most recent user still terminates the list.
+    const recent = this.recent(5, 0);
+    if (!recent.some((p) => p.role === "assistant"))
+      recent.push(
+        ...this.all(
+          `SELECT ${cols} FROM live l JOIN piece p USING(pid) WHERE l.role='assistant' ORDER BY n DESC LIMIT 1`,
+        ).map(checked),
+      );
+    return recent.concat(
       this.all(
         `SELECT ${cols} FROM live l JOIN piece p USING(pid) WHERE l.role='user' ORDER BY n DESC LIMIT 1`,
       ).map(checked),
@@ -589,17 +623,47 @@ export class SqliteStore implements MemoryStore {
     ).map((r) => String(r.id));
   }
   search(o: Search) {
-    const q = match(o.query ?? "");
+    const q = match(o.query ?? "", o.phrase);
     if (!q && !o.ids?.length) return [];
     // Prefer complete identifier matches, then break ties by local proximity and BM25.
     const words = Array.from(new Set((o.query ?? "").toLowerCase().match(/[\p{L}\p{N}]+/gu))).slice(0, 6);
     const positions = words.map(() => "NULLIF(instr(lower(p.body),?),0)").join(",");
-    const proximity = words.length > 1 ? `coalesce(max(${positions}),2147483647),` : "";
+    // Phrase probes discard saturated cues. Read in FTS index order and
+    // stop at the small limit instead of scoring every common occurrence.
+    const proximity = !o.phrase && words.length > 1 ? `coalesce(max(${positions}),2147483647),` : "";
+    // Repeated measurements can crowd out the start and outcome of an
+    // investigation. Keep the best lexical hit, then both ends of the most
+    // recent matching episode. Order before LIMIT so pages never duplicate.
+    const bookends: number[] = [];
+    if (
+      o.historical &&
+      proximity &&
+      !o.ids &&
+      !o.afterEntryId &&
+      !this.one("SELECT 1 FROM origins LIMIT 1")
+    ) {
+      const both = this.one(
+        `WITH hits AS MATERIALIZED (
+        SELECT n FROM raw JOIN live ON live.pid=raw.rowid WHERE raw MATCH ?
+      ), boundary AS (
+        SELECT coalesce(max(pos),0)*1000000 n FROM path JOIN source USING(id)
+        WHERE role='compaction' AND pos*1000000<(SELECT max(n) FROM hits)
+      ) SELECT min(n) first,max(n) last FROM hits WHERE n>(SELECT n FROM boundary)`,
+        q.replaceAll(" OR ", " AND "),
+      );
+      if (both.last != null) {
+        const best = this.search({ query: o.query, limit: 1 })[0];
+        if (best) bookends.push(best.pos, both.last, both.first);
+      }
+    }
+    const priority = bookends.length ? "CASE l.n WHEN ? THEN 0 WHEN ? THEN 1 WHEN ? THEN 2 ELSE 3 END," : "";
+    const order = !q ? "p.id,p.part" : o.phrase ? "raw.rowid" : `${priority}${proximity}raw.rank,l.n DESC`;
     const rows = this.all(
-      `SELECT ${cols}${q ? ",raw.rank rank" : ""} FROM ${q ? "raw JOIN piece p ON p.pid=raw.rowid" : "piece p"} JOIN live l ON p.pid=l.pid WHERE ${q ? "raw MATCH ?" : "1"} ${o.ids ? "AND p.id IN (SELECT value FROM json_each(?))" : ""} ${o.afterEntryId ? "AND l.n>=(SELECT (pos+1)*1000000 FROM path WHERE id=?)" : ""} ORDER BY ${proximity}${q ? "raw.rank,l.n DESC" : "p.id,p.part"} LIMIT ? OFFSET ?`,
+      `SELECT ${cols}${q && !o.phrase ? ",raw.rank rank" : ""} FROM ${q ? "raw JOIN piece p ON p.pid=raw.rowid" : "piece p"} JOIN live l ON p.pid=l.pid WHERE ${q ? "raw MATCH ?" : "1"} ${o.ids ? "AND p.id IN (SELECT value FROM json_each(?))" : ""} ${o.afterEntryId ? "AND l.n>=(SELECT (pos+1)*1000000 FROM path WHERE id=?)" : ""} ORDER BY ${order} LIMIT ? OFFSET ?`,
       ...(q ? [q] : []),
       ...(o.ids ? [JSON.stringify(o.ids)] : []),
       ...(o.afterEntryId ? [o.afterEntryId] : []),
+      ...bookends,
       ...(proximity ? words : []),
       bound(o.limit),
       o.offset ?? 0,

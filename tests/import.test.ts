@@ -15,12 +15,12 @@ import { type TestContext, test } from "node:test";
 import { fake } from "../bench/fake.js";
 import { config } from "../src/config.js";
 import { identify } from "../src/discovery.js";
+import { documentInstruction } from "../src/documents.js";
 import { Generations, type Progress } from "../src/generations.js";
 import { bootstrap, type ImportOptions, type Plan } from "../src/import.js";
 import { Kernel } from "../src/kernel.js";
 import { hash } from "../src/source.js";
 import { SqliteStore } from "../src/sqlite.js";
-import { instruction } from "../src/worker.js";
 
 const timestamp = "2026-03-01T00:00:00Z";
 function msg(id: string, parentId: string | null, content: string, role = "assistant") {
@@ -381,7 +381,10 @@ test("reduced import batches stay atomic; invalid attempts never poison the cach
     ...fake,
     async complete(...args) {
       const [p] = args;
-      const n = JSON.parse(p.slice(p.indexOf(instruction) + instruction.length)).events.length;
+      const { documents } = JSON.parse(p.slice(p.indexOf(documentInstruction) + documentInstruction.length));
+      const n = Math.ceil(
+        Buffer.byteLength(documents[0][1].map((s: [number, string]) => s[1]).join("")) / 1536,
+      );
       sizes.push(n);
       if (broken || n > 2) return "secret bad answer";
       return fake.complete(...args);
@@ -638,16 +641,18 @@ test("manifest imports only listed files across trees, deduplicates and leaves o
     [plan.sessions, plan.documents, plan.added, plan.unchanged, plan.duplicates],
     [0, 35, 34, 1, 1],
   );
-  assert.equal(prompts.length, 34);
+  assert.equal(prompts.length, 1);
+  assert.equal(JSON.parse(prompts[0].split("Input:\n")[1]).documents.length, 34);
+  assert.equal(plan.estimatedCalls, 1);
   assert.doesNotMatch(prompts.join(""), /unlistedMarker|archivedLime|curated list|quartzFinding0\b/);
   assert.equal(readFileSync(join(cwd, manifest), "utf8"), raw);
   assert.equal((await run()).changed, false);
-  assert.equal(prompts.length, 34);
+  assert.equal(prompts.length, 1);
   rmSync(join(cwd, paths[0]));
   writeFileSync(join(cwd, manifest), "notes\n");
   writeFileSync(join(cwd, "notes"), "result: revisedAmber");
   assert.ok((await run()).changed);
-  assert.equal(prompts.length, 35);
+  assert.equal(prompts.length, 2);
   const db = catalog.open(options.audience)!;
   t.after(() => db.close());
   assert.equal(db.stats().entries, 36);
@@ -711,7 +716,7 @@ test("manifest directories and globs match only paths and preserve explicit file
   const plan = plans.at(-1)!;
   assert.equal(plan.documents, 7);
   assert.ok(plan.duplicates >= 2);
-  assert.equal(prompts.length, 7);
+  assert.equal(prompts.length, 1);
   for (const term of [
     "nestedGold",
     "deeperJade",
@@ -732,7 +737,7 @@ test("manifest directories and globs match only paths and preserve explicit file
   assert.equal((await run()).changed, false);
   put("experiments/0050/conclusion.md", "result: newSapphire");
   await run();
-  assert.equal(prompts.length, 8);
+  assert.equal(prompts.length, 2);
   assert.match(prompts.at(-1)!, /newSapphire/);
   const prior = catalog.active;
   put("notes/list.txt", ".research/notes\n.research/notes/deeper/binary");
@@ -944,7 +949,7 @@ test("plain text is selected by content, including in mixed directories and on r
   await run("papers");
   const plan = plans.at(-1)!;
   assert.deepEqual([plan.documents, plan.unchanged, plan.added, plan.skipped], [3, 1, 2, 3]);
-  assert.equal(prompts.length, 3);
+  assert.equal(prompts.length, 2);
   for (const marker of ["measuredQuartz", "exampleSapphire", "extensionlessAmber"])
     assert.ok(prompts.some((p) => p.includes(marker)));
   assert.doesNotMatch(prompts.join(""), /binaryMarker|privateCopy/);
@@ -956,7 +961,7 @@ test("plain text is selected by content, including in mixed directories and on r
   writeFileSync(join(dir, "run.py"), "notText\0");
   await run("papers");
   assert.equal(plans.at(-1)?.removed, 1);
-  assert.equal(prompts.length, 4);
+  assert.equal(prompts.length, 3);
   assert.match(prompts.at(-1)!, /recoveredJade/);
   const db = catalog.open(options.audience)!;
   assert.equal(db.search({ query: "exampleSapphire", limit: 1 }).length, 0);
@@ -1000,7 +1005,7 @@ test("paths accumulate, refresh by scope and never read or infer unselected sour
   };
   await run(".research", ".research/run.json");
   assert.equal(plans.at(-1)?.added, 2);
-  assert.equal(prompts.length, 2);
+  assert.equal(prompts.length, 1);
   assert.doesNotMatch(prompts.join(""), /archivedTeal|unrelatedLime/);
   assert.equal((await run(".research/run.json")).changed, false);
   await run("lab notes");
@@ -1069,8 +1074,8 @@ test("multiple paths are atomic, survive interruption and never expose an unrela
         ...fake,
         async complete(...args) {
           assert.doesNotMatch(args[0], /keepHiddenCopy/);
-          if (++n === 2) throw Error("interrupted");
-          return fake.complete(...args);
+          if (++n === 1) return JSON.stringify({ results: [[0, []]] }); // incomplete envelope
+          throw Error("interrupted");
         },
       },
     }),
@@ -1087,6 +1092,414 @@ test("multiple paths are atomic, survive interruption and never expose an unrela
     assert.equal(db.search({ query: word, limit: 2 }).length, 1);
   db.close();
 });
+test("document rows reject missing, duplicate, foreign and invented selections before any coverage or caching", async (t) => {
+  const { cwd, options, catalog } = await fixture(t);
+  const paths = ["left", "right"];
+  for (const [i, path] of paths.entries())
+    writeFileSync(join(cwd, path), `result: measurement = ${i + 10} mm`);
+  const first = [0, [[1, "result"]]],
+    second = [1, [[3, "result"]]];
+  for (const [i, results] of [
+    [first],
+    [first, first],
+    [second, first],
+    [first, [1, [[1, "result"]]]],
+    [
+      first,
+      [
+        1,
+        [
+          [3, "result"],
+          [3, "result"],
+        ],
+      ],
+    ],
+    [first, [1, [[3, "result", "pilot", "invented"]]]],
+  ].entries()) {
+    let calls = 0;
+    await assert.rejects(
+      bootstrap({
+        ...options,
+        paths,
+        worker: {
+          ...fake,
+          name: `invalid${i}`,
+          async complete() {
+            calls++;
+            // Also reject the smaller prefix: a missing slot in a pair would
+            // be a valid response to a one-document recovery request.
+            return JSON.stringify({ results: calls > 2 ? [] : results });
+          },
+        },
+      }),
+      /rejected/,
+    );
+    assert.equal(calls, 3);
+    assert.equal(catalog.active, null);
+    assert.equal(catalog.progress?.processed, 0);
+    assert.equal(catalog.progress?.reused, 0);
+  }
+  let calls = 0;
+  await bootstrap({
+    ...options,
+    paths,
+    worker: {
+      ...fake,
+      async complete(prompt) {
+        if (!calls++) return JSON.stringify({ results: [first, [1, [[1, "result"]]]] });
+        assert.match(prompt, /^Rejected: Use distinct passage numbers/);
+        return JSON.stringify({ results: [first, second] });
+      },
+    },
+  });
+  assert.equal(catalog.progress?.repairs, 1);
+  const db = catalog.open(options.audience)!;
+  t.after(() => db.close());
+  assert.equal(db.stats().jobs, 2);
+  assert.equal(db.stats().records, 2);
+  for (const r of db.records({ limit: 5 })) {
+    const p = r.evidence[0];
+    const path = db.origin(p.id)!.path!;
+    assert.equal(r.statement, `result: measurement = ${paths.indexOf(path) + 10} mm`);
+    assert.ok(db.evidence(p.id, p.part, p.digest)!.text.includes(r.statement));
+  }
+});
+
+test("document failures identify the rejected constraint without leaking the offending response", async (t) => {
+  const { cwd, options, catalog } = await fixture(t);
+  writeFileSync(join(cwd, "report"), "result: metric 42");
+  const pick = [1, "result"];
+  const row = (...picks: unknown[]) => ({ results: [[0, picks]] });
+  for (const [reason, data] of Object.entries({
+    slots: { results: [] },
+    slotOrder: { results: [[2, []]] },
+    documentShape: { unexpected: "private_value" },
+    selectionShape: row([...pick, "private_value"]),
+    selectionLimit: row(...Array(33).fill(pick)),
+    selectionKind: row([1, "private_value"]),
+    passage: row([20, "result"]),
+    duplicatePassage: row(pick, pick),
+  })) {
+    const requests: string[] = [];
+    await assert.rejects(
+      bootstrap({
+        ...options,
+        paths: ["report"],
+        worker: {
+          ...fake,
+          name: reason,
+          async complete(prompt) {
+            requests.push(prompt);
+            return JSON.stringify(data);
+          },
+        },
+      }),
+      new RegExp(`rejected \\(${reason}\\)`),
+    );
+    assert.equal(requests.length, 2);
+    assert.match(requests[1], /^Rejected: /);
+    assert.equal(catalog.progress?.failure, reason);
+    assert.equal(catalog.progress?.processed, 0);
+    assert.doesNotMatch(JSON.stringify([requests, catalog.progress]), /private_value/);
+    assert.equal(catalog.active, null);
+  }
+});
+
+test("dense windows allow every printed number and a failed prefix resumes without repeating 12 receipts", async (t) => {
+  const { cwd, options, catalog, plans, progress } = await fixture(t);
+  const paths = Array.from({ length: 25 }, (_, i) => `note-${String(i).padStart(2, "0")}`);
+  // The first request has twelve 32-passage windows. The next source has
+  // 38 passages across four pieces, followed by three two-piece sources.
+  for (const [i, path] of paths.entries()) {
+    const lines = i < 12 ? 31 : i === 12 ? 37 : i < 16 ? 26 : 29;
+    const width = i < 12 ? 214 : i === 12 ? 125 : i < 16 ? 95 : 140;
+    writeFileSync(
+      join(cwd, path),
+      Array.from({ length: lines }, (_, j) => `result: doc=${i} marker=${j} `.padEnd(width - 1, "x")).join(
+        "\n",
+      ),
+    );
+  }
+  let resumed = false;
+  const requests: string[] = [];
+  const worker = {
+    ...fake,
+    contextWindow: 500000,
+    maxOutput: 128000,
+    async complete(prompt: string) {
+      const { documents } = JSON.parse(prompt.split("Input:\n")[1]) as {
+        documents: [number, [number, string][]][];
+      };
+      requests.push(prompt);
+      for (const [, spans] of documents) assert(spans.length <= 32);
+      if (resumed) assert.doesNotMatch(prompt, /doc=(?:[0-9]|1[01]) /);
+      if (!resumed && requests.length > 1) return JSON.stringify({ results: [] });
+      return JSON.stringify({
+        results: documents.map(([slot, spans]) => [slot, spans.map(([n]) => [n, "result"])]),
+      });
+    },
+  };
+  const run = () =>
+    bootstrap({
+      ...options,
+      paths,
+      worker,
+      runBatch: async (kernel) => {
+        try {
+          return await kernel.run(options.signal, true, true);
+        } catch {
+          return kernel.run(options.signal, true, false);
+        }
+      },
+    });
+  await assert.rejects(run(), /rejected \(slots\)/);
+  const failed = catalog.progress!;
+  assert.equal(failed.calls, 5);
+  assert.equal(failed.processed, 12);
+  assert.equal(failed.repairs, 1);
+  assert.equal(failed.reductions, 3);
+  assert.equal(failed.retry?.pieces, Math.ceil(failed.batch!.pieces / 2));
+  for (const prompt of requests.slice(2)) assert.match(prompt, /^Rejected: Return exactly one row/);
+  assert.equal(catalog.active, null);
+  progress.length = 0;
+  resumed = true;
+  const result = await run();
+  assert.equal(result.key, failed.generation);
+  assert.equal(plans.at(-1)?.resume, true);
+  assert.match(requests[5], /^Rejected: Return exactly one row/);
+  const first = progress.find((p) => p.batch && p.calls === 1 && p.processed === 12)!;
+  assert.equal(first.batch?.pieces, failed.retry?.pieces);
+  assert.equal(catalog.progress?.retry, undefined);
+  assert.equal(catalog.progress?.processed, 25);
+  const db = catalog.open(options.audience)!;
+  t.after(() => db.close());
+  assert.equal(db.stats().lag, 0);
+  const bodies = new Map<string, string>();
+  const count = db.stats().records;
+  for (let offset = 0; offset < count; offset += 256) {
+    for (const r of db.records({ limit: 256, offset })) {
+      const path = db.origin(r.evidence[0].id)!.path!;
+      bodies.set(path, r.statement + (bodies.get(path) ?? ""));
+    }
+  }
+  for (const path of paths) {
+    const original = path + readFileSync(join(cwd, path), "utf8");
+    assert.equal(bodies.get(path)?.replaceAll(/\s/g, ""), original.replaceAll(/\s/g, ""));
+  }
+});
+
+test("a passage crossing a storage boundary cites both pieces and preserves numbers, Unicode and qualifiers", async (t) => {
+  const { cwd, options, catalog } = await fixture(t);
+  const claim = "result: 17.350 mm — only after 12 h; earlier value withdrawn.";
+  writeFileSync(join(cwd, "note"), `${"p".repeat(1510)}\n${claim}`);
+  await bootstrap({ ...options, paths: ["note"] });
+  const db = catalog.open(options.audience)!;
+  t.after(() => db.close());
+  const [r] = db.records({ limit: 1 });
+  assert.equal(r.statement, claim);
+  assert.deepEqual(
+    r.evidence.map((p) => p.part),
+    [0, 1],
+  );
+  assert.equal(db.stats().coverage, 2);
+});
+
+test("document grouping adapts to model limits and payload density; interrupted groups resume from independent receipts", async (t) => {
+  const { cwd, options, plans, progress, catalog } = await fixture(t);
+  const paths = ["docs"];
+  mkdirSync(join(cwd, "docs"));
+  for (let i = 0; i < 137; i++)
+    writeFileSync(
+      join(cwd, "docs", `file${i.toString().padStart(3, "0")}`),
+      `result: unit${i} has cutoff ${i + 50}\n${"line of details\n".repeat(16)}`,
+    );
+  const large = { ...fake, contextWindow: 500000, maxOutput: 128000 };
+  let smallCalls = 0;
+  const small = { ...fake, contextWindow: 16000, maxOutput: 1024 };
+  await bootstrap({
+    ...options,
+    paths,
+    worker: small,
+    confirm: async (p) => {
+      smallCalls = p.estimatedCalls;
+      return false;
+    },
+  });
+  const requests: string[] = [];
+  const abort = new AbortController();
+  const worker = {
+    ...large,
+    async complete(...args: Parameters<typeof fake.complete>) {
+      requests.push(args[0]);
+      assert.ok(Buffer.byteLength(args[0]) <= 160000 && args[1] <= 32000);
+      return fake.complete(...args);
+    },
+  };
+  await assert.rejects(
+    bootstrap({
+      ...options,
+      paths,
+      worker,
+      price: { input: 2, output: 10 },
+      signal: abort.signal,
+      report: (p) => {
+        progress.push(p);
+        if (p.phase === "extracting" && p.processed) abort.abort();
+      },
+    }),
+  );
+  const plan = plans.at(-1)!;
+  assert(plan.estimatedCalls > 1 && plan.estimatedCalls < smallCalls);
+  assert.equal(plan.estimatedUSD, (plan.estimatedInput * 2 + plan.estimatedOutput * 10) / 1000000);
+  const partial = catalog.progress?.processed ?? 0;
+  assert(partial > 10 && partial < 137);
+  assert.equal(catalog.active, null);
+  assert.equal(requests.length, 1);
+  assert.match(requests[0], /unit0 has/);
+  await bootstrap({ ...options, paths, worker });
+  assert.equal(requests.length, plan.estimatedCalls);
+  assert.doesNotMatch(requests.slice(1).join(""), /unit0 has/);
+  assert.equal(catalog.progress?.processed, 137);
+  assert.equal(catalog.progress?.calls, plan.estimatedCalls - 1);
+  const db = catalog.open(options.audience)!;
+  t.after(() => db.close());
+  assert.equal(db.stats().records, 137);
+  assert.equal(db.stats().lag, 0);
+  assert.equal(db.stats().jobs, 137);
+});
+
+test("counting long line splits before packing keeps a single dense piece fully selectable", async (t) => {
+  const { cwd, options, catalog } = await fixture(t);
+  const text = "測".repeat(220) + "\nresult: 1.25 mm".repeat(30);
+  writeFileSync(join(cwd, "mixed"), text);
+  await bootstrap({
+    ...options,
+    paths: ["mixed"],
+    worker: {
+      ...fake,
+      async complete(prompt) {
+        const spans = JSON.parse(prompt.split("Input:\n")[1]).documents[0][1] as [number, string][];
+        assert(spans.length <= 32 && spans.every(([, s]) => Buffer.byteLength(s) <= 420));
+        assert.equal(spans.map(([, s]) => s).join(""), `mixed\n${text}`);
+        return JSON.stringify({ results: [[0, spans.map(([n]) => [n, "result"])]] });
+      },
+    },
+  });
+  const batch = catalog.progress?.batch;
+  assert(batch);
+  assert.equal(batch.pieces, 1);
+  const db = catalog.open(options.audience)!;
+  t.after(() => db.close());
+  assert.equal(db.stats().records, batch.passages);
+});
+
+test("dense valid selections fit the byte ceiling even far above the sparse price estimate", async (t) => {
+  const { cwd, options, catalog, plans } = await fixture(t);
+  const paths = Array.from({ length: 30 }, (_, i) => `note${i}`);
+  for (const file of paths)
+    writeFileSync(
+      join(cwd, file),
+      Array.from({ length: 31 }, (_, i) => `measurement ${i} for ${file}`).join("\n"),
+    );
+  const responses: number[] = [];
+  const worker = {
+    ...fake,
+    contextWindow: 500000,
+    maxOutput: 128000,
+    async complete(prompt: string, max: number) {
+      const { documents, outputMaxBytes } = JSON.parse(prompt.split("Input:\n")[1]);
+      const results = documents.map(([slot, spans]: [number, [number, string][]]) => [
+        slot,
+        spans.map(([n]) => [n, "hypothesis"]),
+      ]);
+      const raw = JSON.stringify({ results });
+      assert.equal(outputMaxBytes, max);
+      assert(Buffer.byteLength(raw) <= max && max <= 32000);
+      responses.push(Buffer.byteLength(raw));
+      return raw;
+    },
+  };
+  await bootstrap({ ...options, paths, worker, price: { input: 2, output: 10 } });
+  assert.equal(responses.length, plans[0].estimatedCalls);
+  assert(responses.length > 1 && responses.length < paths.length);
+  assert(plans[0].denseUSD! > plans[0].estimatedUSD!);
+  assert.equal(catalog.progress?.repairs, 0);
+  assert.equal(catalog.progress?.processed, paths.length);
+  const db = catalog.open(options.audience)!;
+  assert.equal(db.stats().records, paths.length * 32);
+  db.close();
+});
+
+test("oversized document responses retry a smaller prefix instead of repairing at the same size", async (t) => {
+  const { cwd, options, catalog, progress } = await fixture(t);
+  const paths = Array.from({ length: 8 }, (_, i) => `note${i}`);
+  for (const file of paths) writeFileSync(join(cwd, file), `result: ${file}`);
+  const sizes: number[] = [];
+  await bootstrap({
+    ...options,
+    paths,
+    worker: {
+      ...fake,
+      async complete(...args) {
+        const rows = JSON.parse(args[0].split("Input:\n")[1]).documents;
+        sizes.push(rows.length);
+        if (rows.length > 4) return "x".repeat(args[1] + 1);
+        return fake.complete(...args);
+      },
+    },
+  });
+  assert.deepEqual(sizes, [8, 4, 4]);
+  assert.equal(catalog.progress?.repairs, 0);
+  assert.equal(catalog.progress?.reductions, 1);
+  assert.equal(catalog.progress?.processed, 8);
+  assert(
+    progress.some(
+      (p) => p.batch?.failure === "output" && p.batch.responseBytes === 4001 && p.processed === 0,
+    ),
+  );
+});
+
+test("validated document selections are reused when a new neighbor changes the grouping", async (t) => {
+  const { cwd, options, catalog } = await fixture(t);
+  const paths = ["a", "b", "c"];
+  for (const name of paths) writeFileSync(join(cwd, name), `result: value for ${name}`);
+  const abort = new AbortController();
+  await assert.rejects(
+    bootstrap({
+      ...options,
+      paths,
+      signal: abort.signal,
+      report: (p) => {
+        if (p.phase === "validating") abort.abort();
+      },
+    }),
+  );
+  writeFileSync(join(cwd, "b"), "result: replacement beta");
+  await bootstrap({
+    ...options,
+    paths,
+    worker: {
+      ...fake,
+      async complete(...args) {
+        assert.match(args[0], /replacement beta/);
+        assert.doesNotMatch(args[0], /value for/);
+        return fake.complete(...args);
+      },
+    },
+  });
+  assert.equal(catalog.progress?.calls, 1);
+  assert.equal(catalog.progress?.reused, 2);
+  const db = catalog.open(options.audience)!;
+  t.after(() => db.close());
+  assert.deepEqual(
+    db
+      .records({ limit: 5 })
+      .map((r) => r.statement)
+      .sort(),
+    ["result: replacement beta", "result: value for a", "result: value for c"],
+  );
+});
+
 test("cache bounds, integrity checks and policy replacement apply per project", async (t) => {
   const { catalog, dir } = await fixture(t);
   catalog.lock();

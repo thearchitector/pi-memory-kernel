@@ -1,5 +1,6 @@
 import { type ArtifactReceipt, receipts } from "./artifacts.js";
 import type { Config } from "./config.js";
+import { freshText } from "./nested.js";
 import { clean, cost, hash, idSchema } from "./text.js";
 
 export { clean, cost, hash, idSchema, short } from "./text.js";
@@ -61,6 +62,22 @@ export function toSource(e: any, c: Config): Source {
       return src;
     }
     src.role = m.role;
+    // Wrapper logs are not receipts. Even without a bridge (failed script,
+    // canceled execution), never feed a nested lookup back as observation.
+    if (
+      m.role === "toolResult" &&
+      (m.details?.pmkNested ||
+        [m.nestedCalls?.calls, m.details?.calls].some(
+          (calls) =>
+            Array.isArray(calls) && calls.some((x) => x?.name === "pmk_recall" || x?.name === "pmk_link"),
+        ))
+    ) {
+      if (!m.isError) {
+        src.links = receipts(m.details?.pmkNested, c);
+        src.text = clean(freshText(m.content, m.details?.pmkNested?.fresh), c);
+      }
+      return src;
+    }
     src.text = clean(
       (m.role === "bashExecution" ? `${m.command}\n${m.output}` : visible(m.content)) +
         (m.truncated || m.details?.truncation?.truncated ? "\n[truncated upstream]" : ""),

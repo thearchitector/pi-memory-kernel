@@ -26,6 +26,33 @@ function fact(j: Job, p: Piece): RecordVersion {
     evidence: [p],
   };
 }
+test("historical search retains lexical winner plus both ends of a noisy episode without page overlap", (t) => {
+  const db = new SqliteStore(":memory:", "bookends");
+  t.after(() => db.close());
+  const append = (id: string, text: string, role = "toolResult") =>
+    db.append({ id, parentId: db.leaf, text, role });
+  append("before", "experimental pressure");
+  append("cp", "", "compaction");
+  append("first", "Starting conditions: experimental pressure high");
+  for (let i = 0; i < 25; i++) append(`m${i}`, "experimental pressure");
+  append("last", "After repeated tests: experimental pressure low");
+  append("after", "unrelated experimental remark");
+  const opts = { query: "experimental pressure", limit: 3 };
+  const all = db.search({ ...opts, historical: true, limit: 50 });
+  assert.equal(all[0].id, db.search(opts)[0].id);
+  assert.deepEqual(
+    all.slice(1, 3).map((x) => x.id),
+    ["last", "first"],
+  );
+  assert.equal(new Set(all.map((x) => x.id)).size, 29);
+  assert.deepEqual(
+    Array.from({ length: 10 }, (_, i) => db.search({ ...opts, historical: true, offset: i * 3 })).flat(),
+    all,
+  );
+  db.append({ id: "edit", parentId: db.leaf, role: "edit", target: "first", text: "" });
+  assert.ok(!db.search({ ...opts, historical: true }).some((p) => p.id === "first"));
+});
+
 test("identity, edit masking, digest, transactional rollback and branch visibility", () => {
   const db = new SqliteStore(":memory:", "x");
   db.append(a);
@@ -62,6 +89,49 @@ test("identity, edit masking, digest, transactional rollback and branch visibili
   db.select("b");
   assert.equal(db.history("aR").length, 1);
   db.close();
+});
+test("edits fence in-flight work, retain the unaffected chain across epochs and reselect the original sibling", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pmk-epochs-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "db");
+  let db = new SqliteStore(file, "edit");
+  const commit = () => {
+    const pieces = db.pending(8);
+    const job = db.begin(pieces, "worker");
+    db.apply(job, pieces, [fact(job, pieces[0])]);
+  };
+  db.append(a);
+  commit();
+  db.append(b);
+  commit();
+  db.append({ ...b, id: "c", parentId: "b" });
+  const parts = db.pending(1),
+    lease = db.begin(parts, "worker");
+  db.append({ id: "d", target: "c", parentId: "c", role: "edit", text: "" });
+  assert.throws(() => db.apply(lease, parts, []), /stale/);
+  assert.equal(db.stats().jobs, 2);
+  assert.equal(db.pending(1).length, 0);
+  db.append({ ...b, id: "e", parentId: "d" });
+  commit();
+  db.append({ id: "f", target: "b", parentId: "e", role: "edit", text: "replacement" });
+  assert.equal(db.stats().jobs, 1);
+  assert.deepEqual(
+    db.pending(3).map((x) => x.id),
+    ["e", "f"],
+  );
+  assert.equal(db.history("aR")[0].rev, "aV");
+  assert.equal(db.history("bR").length, 0);
+  db.close();
+  db = new SqliteStore(file, "edit");
+  t.after(() => db.close());
+  db.select("e");
+  assert.equal(db.stats().jobs, 3);
+  assert.equal(db.history("bR")[0].rev, "bV");
+  db.select("f");
+  assert.equal(db.stats().jobs, 1);
+  assert.equal(db.history("aR")[0].rev, "aV");
+  db.select("b");
+  assert.equal(db.stats().jobs, 2);
 });
 test("failed job retains only a diagnostic code until a valid receipt replaces it", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pmk-"));

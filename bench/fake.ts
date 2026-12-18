@@ -1,3 +1,4 @@
+import { documentInstruction } from "../src/documents.js";
 import { cost, short } from "../src/source.js";
 import { instruction, type Worker } from "../src/worker.js";
 
@@ -7,6 +8,25 @@ export const fake: Worker = {
   price: { input: 0, output: 0 },
   contextWindow: 64000,
   async complete(prompt, max) {
+    if (prompt.includes(documentInstruction)) {
+      const { documents } = JSON.parse(
+        prompt.slice(prompt.indexOf(documentInstruction) + documentInstruction.length),
+      ) as { documents: [number, [number, string][]][] };
+      return JSON.stringify({
+        results: documents.map(([slot, spans]) => [
+          slot,
+          spans
+            .flatMap(([number, text]) => {
+              const m =
+                /^(task|hypothesis|decision|lesson|result|obligation|belief|entity)\s*(?:\[([\w.-]{1,48})\])?\s*:/im.exec(
+                  text,
+                );
+              return m ? [[number, m[1].toLowerCase()]] : [];
+            })
+            .slice(0, 32),
+        ]),
+      });
+    }
     const { events } = JSON.parse(prompt.slice(prompt.indexOf(instruction) + instruction.length)) as {
       events: [string, number, string, string][];
     };

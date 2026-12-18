@@ -7,9 +7,11 @@ import type {
   ContextWithSystemEvent,
   ExtensionAPI,
   SessionBeforeCompactEvent,
+  SessionBeforeCompactResult,
   SessionEntry,
+  TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { buildSessionProjection, findCutPoint, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type Access, workerModel } from "./access.js";
 import type { Config } from "./config.js";
 import { contextEstimate, keptEstimate } from "./context.js";
@@ -17,6 +19,7 @@ import { type ImportSelection, identify } from "./discovery.js";
 import { Generations, type Progress, privateDirectory } from "./generations.js";
 import { bootstrap } from "./import.js";
 import { Kernel, mechanical } from "./kernel.js";
+import { NestedResults } from "./nested.js";
 import { headroom, RECALL_WRAP, SUMMARY_WRAP } from "./projection.js";
 import { cost, hash, toSource } from "./source.js";
 import { SqliteStore } from "./sqlite.js";
@@ -32,17 +35,29 @@ const owner = (leaf: string | null, kept: string, summary: string) =>
 export function validBoundary(entries: SessionEntry[], kept: string) {
   const pending = new Set<string>();
   let found = false;
-  for (const e of entries) {
-    if (e.id === kept) {
+  // A removed failed assistant is not an outstanding call. Conversely, a
+  // removed result must not make a still-visible call safe to split.
+  const projected = entries.some((e) => e.type === "context_edit" || e.type === "compaction")
+    ? buildSessionProjection(entries).entries
+    : entries.map((sourceEntry) => ({
+        sourceEntry,
+        messages: sourceEntry.type === "message" ? [sourceEntry.message] : [],
+      }));
+  for (const { sourceEntry, messages } of projected) {
+    if (sourceEntry.id === kept) {
       if (pending.size) return false;
       found = true;
     }
-    if (e.type !== "message") continue;
-    const m = e.message;
-    if (m.role === "assistant") {
-      for (const b of m.content) if (b.type === "toolCall") pending.add(b.id);
+    for (const m of messages) {
+      if (m.role === "assistant") {
+        for (const b of m.content)
+          if (b.type === "toolCall") {
+            if (pending.has(b.id)) return false;
+            pending.add(b.id);
+          }
+      }
+      if (m.role === "toolResult" && !pending.delete(m.toolCallId)) return false;
     }
-    if (m.role === "toolResult" && !pending.delete(m.toolCallId)) return false;
   }
   return found && !pending.size;
 }
@@ -96,6 +111,7 @@ function resolveWorker(ctx: Context, c: Config, totals: ReturnType<typeof usage>
 }
 export class Runtime {
   readonly db: SqliteStore;
+  readonly nested = new NestedResults();
   readonly kernel: Kernel;
   readonly file: string;
   private dir: string;
@@ -111,6 +127,8 @@ export class Runtime {
   private transient?: string;
   private recovering = false;
   private candidate?: string;
+  private draft?: string;
+  private nextPressureCheck = 0;
   private workerFailures = 0;
   private lastFailure: FailureCode | null = null;
   private contextIssue = "";
@@ -131,6 +149,14 @@ export class Runtime {
     worker: usage(),
     fallbacks: 0,
     compactions: 0,
+    proactive: 0,
+    deferred: 0,
+    pressureRequests: 0,
+    recallRequests: 0,
+    projectRequests: 0,
+    projectItems: 0,
+    projectLookups: 0,
+    projectLookupHits: 0,
     compactionMs: 0,
     managed: 0,
     unmanaged: 0,
@@ -164,8 +190,10 @@ export class Runtime {
   }
   private observe(e: SessionEntry) {
     const s = toSource(e, this.c);
+    if (s.target) this.kernel.abort();
     this.db.append(s);
     if (e.type !== "compaction") return;
+    this.nextPressureCheck = 0;
     this.transient = undefined;
     this.owned =
       s.checkpoint?.key === owner(e.parentId, e.firstKeptEntryId, e.summary) && e.summary.startsWith("PMK/1")
@@ -181,7 +209,15 @@ export class Runtime {
     const sm = ctx.sessionManager;
     if (sm.getSessionId() !== this.db.session) throw Error("scope changed");
     const leaf = sm.getLeafId();
-    if (!full && this.leaf === leaf) return;
+    if (!full && this.leaf === leaf) {
+      // A later boundary handler may discard a draft without appending an entry.
+      if (this.draft) {
+        this.db.cancel(this.draft);
+        this.draft = undefined;
+        this.nextPressureCheck = 0;
+      }
+      return;
+    }
     let at = leaf;
     const delta: SessionEntry[] = [];
     while (!full && at && at !== this.leaf && delta.length < 256) {
@@ -203,12 +239,27 @@ export class Runtime {
       if (this.db.leaf !== leaf) throw Error("lineage mismatch");
     });
     this.leaf = leaf;
-    if (reset) this.recovering = !!this.owned && !this.db.checkpoint();
+    // Pi commits boundary drafts after all handlers and does not emit the
+    // manual session_compact notification for them. Trust only the branch.
+    if (this.draft) {
+      if (this.db.checkpoint()?.key === this.draft) {
+        this.totals.proactive++;
+        this.totals.compactions++;
+        this.post = true;
+        this.recovering = false;
+      } else this.db.cancel(this.draft);
+      this.draft = undefined;
+    }
+    if (reset) {
+      this.nextPressureCheck = 0;
+      this.recovering = !!this.owned && !this.db.checkpoint();
+    }
     this.kernel.advance();
   }
   async close() {
     if (this.closed) return;
     this.closed = true;
+    this.nested.clear();
     clearTimeout(this.wake);
     this.controller.abort();
     this.importing?.abort();
@@ -232,6 +283,7 @@ export class Runtime {
   private fallback(ctx: Context, reason: string) {
     this.totals.fallbacks++;
     this.warn(ctx, `${reason}; native fallback (outside PMK budget)`);
+    return undefined;
   }
   get active() {
     return !this.paused && !this.closed && !this.otherOwner;
@@ -341,14 +393,88 @@ export class Runtime {
       }
     }
   }
-  async compact(e: SessionBeforeCompactEvent, ctx: Context, pi: ExtensionAPI) {
+  // Manual ctx.compact() aborts an active run. A turn-end draft instead
+  // preserves Pi's natural continuation, tool ordering and two-phase commit.
+  async pressure(e: TurnEndEvent, ctx: Context, pi: ExtensionAPI) {
+    if (
+      !this.active ||
+      this.busy ||
+      this.blocked ||
+      this.draft ||
+      this.candidate ||
+      e.entries.length ||
+      ctx.signal?.aborted ||
+      e.message.role !== "assistant" ||
+      !["toolUse", "stop"].includes(e.message.stopReason)
+    )
+      return;
+    const policy = pi.getSettings?.().compaction;
+    if (policy?.enabled === false || !ctx.model) return;
+    // Include the visible floor as well as usage: a single large result can
+    // outrun a previous provider receipt, especially with multibyte text.
+    const { contextWindow: window, unmanaged } = contextEstimate(ctx, e.context.contextMessages);
+    const tokens = unmanaged - 1024;
+    if (!Number.isFinite(tokens) || tokens <= 0) return;
+    const reserve = Math.min(this.c.outputReserveTokens, ctx.model.maxTokens || this.c.outputReserveTokens);
+    const full = Math.floor(window * (1 - this.c.tokenSafetyMarginRatio)) - reserve - 1024;
+    const threshold = full - Math.min(this.c.managedMaxTokens, Math.floor(full / 3));
+    if (full <= 0 || tokens < threshold || (tokens < this.nextPressureCheck && this.db.pending(1).length))
+      return;
+    const entries = ctx.sessionManager.getBranch();
+    const start = entries.findLastIndex((x) => x.type === "compaction") + 1;
+    const { firstKeptEntryIndex: at } = findCutPoint(
+      entries,
+      start,
+      entries.length,
+      Math.max(1, Math.min(policy?.keepRecentTokens ?? 16384, Math.floor(threshold / 4))),
+    );
+    if (at <= start || !entries[at]) return;
+    // Leave room for the next attempt, without paying catch-up on every turn
+    // during an outage or when the current tool batch alone fills the window.
+    this.nextPressureCheck = tokens + Math.min(4096, Math.floor(window / 20));
+    const result = await this.checkpoint(entries, entries[at].id, tokens, ctx.signal, ctx, pi, true);
+    if (!result) return;
+    const { summary, firstKeptEntryId, details } = result.compaction;
+    return { entries: [{ type: "compaction" as const, summary, firstKeptEntryId, details }] };
+  }
+  async compact(
+    e: SessionBeforeCompactEvent,
+    ctx: Context,
+    pi: ExtensionAPI,
+  ): Promise<SessionBeforeCompactResult | undefined> {
     if (this.blocked) return { cancel: true as const };
     if (!this.active || this.busy) return;
+    if (e.reason === "overflow") this.disableRecall = true;
+    if (e.customInstructions) return this.fallback(ctx, "custom instructions");
+    return this.checkpoint(
+      e.branchEntries,
+      e.preparation.firstKeptEntryId,
+      e.preparation.tokensBefore,
+      e.signal,
+      ctx,
+      pi,
+      false,
+    );
+  }
+  private async checkpoint(
+    entries: SessionEntry[],
+    kept: string,
+    tokensBefore: number,
+    abort: AbortSignal | undefined,
+    ctx: Context,
+    pi: ExtensionAPI,
+    early: boolean,
+  ) {
+    const decline = (reason: string) => {
+      if (early) this.totals.deferred++;
+      else this.fallback(ctx, reason);
+      return undefined;
+    };
     const start = performance.now();
     this.busy = true;
     const expired = () => performance.now() - start >= this.c.compactionCatchUpTimeoutMs;
     const timeout = AbortSignal.timeout(this.c.compactionCatchUpTimeoutMs),
-      signal = AbortSignal.any([timeout, e.signal, this.controller.signal]);
+      signal = AbortSignal.any([timeout, ...(abort ? [abort] : []), this.controller.signal]);
     const cancel = () => {
       this.catchUpTimedOut = timeout.aborted;
       this.kernel.abort();
@@ -356,20 +482,18 @@ export class Runtime {
     signal.addEventListener("abort", cancel, { once: true });
     try {
       this.sync(ctx);
-      if (this.otherOwner) return this.fallback(ctx, "other compactor detected");
+      if (this.otherOwner) return decline("other compactor detected");
       const leaf = this.leaf;
-      const { firstKeptEntryId: kept, tokensBefore } = e.preparation;
-      if (e.reason === "overflow") this.disableRecall = true;
-      if (!leaf || e.customInstructions || !validBoundary(e.branchEntries, kept))
-        return this.fallback(ctx, "unsafe boundary or custom instructions");
+      if (!leaf || !validBoundary(entries, kept)) return decline("unsafe boundary");
       for (let i = 0; i < this.c.compactionCatchUpMaxChunks && this.db.pending(1).length; i++) {
         signal.throwIfAborted();
         if (expired()) throw Error("deadline");
         if (!(await this.extract(ctx, signal, true, false))) break;
       }
       if (this.db.pending(1).length || leaf !== ctx.sessionManager.getLeafId() || this.closed || this.paused)
-        return this.fallback(ctx, "incomplete coverage");
-      const unmanaged = keptEstimate(e.branchEntries, kept, ctx.getSystemPrompt(), pi.getAllTools());
+        return decline("incomplete coverage");
+      const unmanaged = keptEstimate(entries, kept, ctx.getSystemPrompt(), pi.getAllTools());
+      if (early && unmanaged >= tokensBefore * 0.8) return decline("insufficient reduction");
       const window = Math.min(
         ctx.model?.contextWindow ?? 0,
         ctx.getContextUsage?.()?.contextWindow ?? Infinity,
@@ -379,15 +503,16 @@ export class Runtime {
       const p = this.kernel.project(budget);
       signal.throwIfAborted();
       if (expired()) throw Error("deadline");
-      if (p.blocked) return this.fallback(ctx, p.blockedBy === "headroom" ? noRoom : anchorsBlocked);
+      if (p.blocked) return decline(p.blockedBy === "headroom" ? noRoom : anchorsBlocked);
       const key = owner(leaf, kept, p.summary);
       this.db.saveCheckpoint({ key, leaf, summary: p.summary, kept });
-      this.candidate = key;
+      if (early) this.draft = key;
+      else this.candidate = key;
       return {
         compaction: { summary: p.summary, firstKeptEntryId: kept, tokensBefore, details: { pmk: key } },
       };
     } catch {
-      return this.fallback(ctx, "checkpoint unavailable");
+      return decline("checkpoint unavailable");
     } finally {
       this.busy = false;
       this.catchUpTimedOut = false;
@@ -439,7 +564,22 @@ export class Runtime {
       ctx,
       messages.filter((m) => m !== owned),
     );
-    const budget = headroom(this.c, estimate.contextWindow, estimate.unmanaged, ctx.model?.maxTokens);
+    let budget = headroom(this.c, estimate.contextWindow, estimate.unmanaged, ctx.model?.maxTokens);
+    // A large tool result or delayed extraction can cross the early trigger.
+    // Only protected anchors can borrow from the transition reserve. Retain
+    // at least 5% native safety and the entire output allowance. Never charge
+    // the bridge to a larger budget or pretend a checkpoint was committed.
+    const bridge = !!owned && budget < this.c.anchorsMaxTokens + RECALL_WRAP + 256;
+    if (bridge) {
+      const safe = headroom(
+        { ...this.c, tokenSafetyMarginRatio: 0.05 },
+        estimate.contextWindow,
+        estimate.unmanaged,
+        ctx.model?.maxTokens,
+      );
+      budget = Math.max(budget, Math.min(this.c.anchorsMaxTokens, safe));
+      this.totals.pressureRequests++;
+    }
     Object.assign(this.totals, estimate, { managed: 0, managedBudget: budget });
     // A fork or a missing sidecar can inherit a PMK checkpoint before its
     // evidence has been reprocessed. Never replace it with an empty frontier.
@@ -460,22 +600,38 @@ export class Runtime {
       this.contextWarning(ctx, `${noRoom}; optional recall skipped`);
       return messages.length === e.messages.length ? undefined : { messages };
     }
-    const p = this.kernel.project(budget, undefined, !!owned);
+    const p = this.kernel.project(
+      bridge ? budget : budget - (owned ? RECALL_WRAP : 0),
+      undefined,
+      !!owned,
+      bridge,
+    );
     if (p.blocked) {
       this.contextWarning(ctx, p.blockedBy === "headroom" ? noRoom : anchorsBlocked);
       if (owned) ctx.abort();
       return;
     }
-    this.contextWarning(ctx);
-    const allowed = !this.disableRecall && !this.workerFailures;
-    const recall = allowed ? p.recall : "";
-    const used = (owned ? cost(p.summary) + SUMMARY_WRAP : 0) + (recall ? cost(recall) + RECALL_WRAP : 0);
+    this.contextWarning(ctx, bridge ? "context pressure; protected references only" : "");
+    // Never rewrite the expensive prefix just because relevance, a task or
+    // an interpretation changed. The stored checkpoint remains self-contained;
+    // requests use a protected header plus one replaceable late block.
+    const allowed = !bridge && !this.disableRecall && !this.workerFailures;
+    if (allowed && p.recall) {
+      this.totals.recallRequests++;
+      const project = p.ids.filter(
+        (id) => id.startsWith("project:") || id.startsWith("link:project:"),
+      ).length;
+      if (project) this.totals.projectRequests++;
+      this.totals.projectItems += project;
+    }
+    const recall = (owned && !bridge ? p.summary.slice(p.header.length) : "") + (allowed ? p.recall : "");
+    const used = (owned ? cost(p.header) + SUMMARY_WRAP : 0) + (recall ? cost(recall) + RECALL_WRAP : 0);
     if (used > budget) throw Error("aggregate overflow");
-    if (owned) this.transient = p.summary;
+    if (owned) this.transient = p.header;
     this.totals.managed = used;
     if (!owned && !recall && messages.length === e.messages.length) return;
     const updated = messages.map((m) =>
-      m === owned && m.role === "compactionSummary" ? { ...m, summary: p.summary } : m,
+      m === owned && m.role === "compactionSummary" ? { ...m, summary: p.header } : m,
     );
     if (recall)
       updated.push({
@@ -504,6 +660,10 @@ export class Runtime {
     }
     return null;
   }
+  projectLookup(hit: boolean) {
+    this.totals.projectLookups++;
+    if (hit) this.totals.projectLookupHits++;
+  }
   status(ctx: Context) {
     const {
       entries: evidenceCoverage,
@@ -518,11 +678,13 @@ export class Runtime {
         : this.workerFailures
           ? "backoff"
           : "closed";
+    const batch = this.progress?.batch;
+    const inFlight = this.blocked && batch && batch.elapsedMs === undefined;
     return {
       active: this.active && this.access.valid(ctx),
       conflict: this.otherOwner,
       paused: this.paused,
-      import: this.progress,
+      import: inFlight ? { ...this.progress, inFlightMs: Date.now() - batch.startedAt } : this.progress,
       projectGeneration: this.project?.session,
       model: ctx.model?.id,
       workerModel: this.kernel.worker.name,
@@ -565,7 +727,25 @@ export class Runtime {
       const project = catalog.open(this.audience(ctx));
       this.project?.close();
       this.project = project;
-      this.kernel.attach(project);
+      this.kernel.attach(project, (id) => {
+        // Use only reference hints from finalized visible project lookups.
+        // Never ingest tool output as fresh evidence or reuse remembered prose.
+        const entry = ctx.sessionManager.getEntry(id);
+        if (entry?.type !== "message" || entry.message.role !== "toolResult") return [];
+        const m = entry.message;
+        if (m.isError || ("excludeFromContext" in m && m.excludeFromContext)) return [];
+        const details = (
+          m.toolName === "pmk_recall"
+            ? m.details
+            : (m.details as { pmkNested?: unknown } | undefined)?.pmkNested
+        ) as { projectRefs?: unknown } | undefined;
+        const refs = details?.projectRefs;
+        return Array.isArray(refs)
+          ? refs
+              .slice(0, 8)
+              .filter((s): s is string => typeof s === "string" && /^[dp][a-f0-9]{64}#\d{1,6}$/.test(s))
+          : [];
+      });
       const p = catalog.progress;
       this.progress =
         p && ["awaiting confirmation", "extracting", "validating"].includes(p.phase)
@@ -588,15 +768,51 @@ export class Runtime {
       ...(ctx.signal ? [ctx.signal] : []),
     ]);
     let unlisten: (() => void) | undefined;
+    let tick: NodeJS.Timeout | undefined;
+    const display = (p: Progress) => {
+      const wait = Math.ceil((this.retryAt - Date.now()) / 1000);
+      const batch = p.batch;
+      const activity =
+        wait > 0
+          ? `retry in ${wait}s`
+          : batch && batch.elapsedMs === undefined
+            ? `${batch.slots} slots · ${Math.floor((Date.now() - batch.startedAt) / 1000)}s`
+            : `indexed ${p.indexed ?? 0}`;
+      const line = `PMK import: ${p.phase} · ${p.processed ?? 0}/${p.total ?? "?"} processed · ${p.calls ?? 0} calls · ${activity} · Esc cancels`;
+      ctx.ui.setStatus("pmk", line);
+      // The TUI can queue commands and hide/truncate footer status. Keep
+      // progress visible independently of editor state or Enter encodings.
+      if (ctx.mode === "tui" && p.phase === "extracting")
+        ctx.ui.setWidget?.("pmk-import", [
+          line,
+          `Indexed ${p.indexed ?? 0} · reused ${p.reused ?? 0} · repairs ${p.repairs ?? 0} · reductions ${p.reductions ?? 0} · last rejection ${p.lastRejection ?? "none"}`,
+        ]);
+    };
     try {
       await this.kernel.settle();
-      if (ctx.mode === "tui")
+      if (ctx.mode === "tui") {
         unlisten = ctx.ui.onTerminalInput((data) => {
           if (data === "\x1b" || data === "\x03") {
             controller.abort();
             return { consume: true };
           }
+          // Pi's idle input loop awaits the import handler before dispatching
+          // another command. Handle only exact status + Enter while it waits.
+          if (
+            this.progress?.phase !== "awaiting confirmation" &&
+            ["\r", "\x1b[13u", "\x1b[13;1u", "\x1b[13;1:1u"].includes(data) &&
+            ctx.ui.getEditorText?.().trim() === "/pmk:status"
+          ) {
+            ctx.ui.setEditorText("");
+            ctx.ui.notify(JSON.stringify(this.status(ctx)), "info");
+            return { consume: true };
+          }
         });
+        tick = setInterval(() => {
+          if (!signal.aborted && this.progress?.phase === "extracting") display(this.progress);
+        }, 1000);
+        tick.unref();
+      }
       const result = await bootstrap({
         parent: this.access.parent,
         cwd: this.access.root,
@@ -622,7 +838,7 @@ export class Runtime {
         },
         report: (p) => {
           this.progress = p;
-          ctx.ui.setStatus("pmk", `PMK import: ${p.phase} ${p.indexed ?? 0}/${p.total ?? "?"} · Esc cancels`);
+          display(p);
         },
         confirm: async (p) => {
           const estimate = p.estimatedUSD === null ? "unknown" : `$${p.estimatedUSD.toFixed(4)}`;
@@ -642,7 +858,13 @@ export class Runtime {
                     `${p.sessions} historical Pi sessions; ${p.skipped} skipped. Current session stays separate. Imported documents will be preserved.`,
                   ]),
               `${p.unique} events, ${p.duplicates} duplicates, ~${p.bytes} bytes.`,
-              `Worker ${p.worker} (reasoning: ${this.c.worker.reasoning}): ~${p.estimatedCalls} calls, estimated USD ${estimate} (not a ceiling; retries and actual billing may vary).`,
+              `Worker ${p.worker} (reasoning: ${this.c.worker.reasoning}): ~${p.estimatedCalls} cold calls, ~${p.estimatedInput} input / ${p.estimatedOutput} output tokens, estimated USD ${estimate}.`,
+              ...(p.denseOutput !== undefined
+                ? [
+                    `Dense selection scenario: ~${p.denseOutput} output tokens, total USD ${p.denseUSD == null ? "unknown" : `$${p.denseUSD.toFixed(4)}`} if all eligible selections are used.`,
+                  ]
+                : []),
+              `Illustrative at 3 bytes/token${p.paths.length ? ", sparse estimate ~1 passage/KiB, 18 bytes per selection" : ", response assumed half full"}. Not a ceiling: excludes reasoning, retries and adaptive resizing. Reuse, pricing and actual billing may vary.`,
               "The provider will receive potentially sensitive content. Confirm only if authorized.",
               p.resume ? "Resume staged work." : "A new generation will be staged.",
               "Future sessions in this project can read imported history.",
@@ -677,8 +899,10 @@ export class Runtime {
       throw error;
     } finally {
       controller.abort();
+      clearInterval(tick);
       unlisten?.();
       this.importing = undefined;
+      if (ctx.mode === "tui") ctx.ui.setWidget?.("pmk-import", undefined);
       ctx.ui.setStatus("pmk", undefined);
     }
   }

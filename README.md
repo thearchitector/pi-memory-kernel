@@ -4,7 +4,7 @@ Pi Memory Kernel (PMK) helps [Pi](https://pi.dev/) remember decisions, evidence,
 
 ## 1. Quick start
 
-**PMK starts automatically wherever Pi loads it, including headless sessions.** It stores searchable, unencrypted copies of visible session history and tool data locally. The memory worker receives excerpts and interpretations; the main model receives recalled content, including artifact references. These extra calls can cost money or use subscription quota. Redaction can miss secrets.
+**PMK starts automatically wherever Pi loads it, including headless sessions.** It stores searchable, unencrypted copies of visible session history and tool data locally. The memory worker receives excerpts and interpretations; the main model receives recalled content, including artifact references. Both can receive material from confirmed project imports in later sessions. These extra calls can cost money or use subscription quota. Redaction can miss secrets.
 
 Use Pi 1.10.0, Node.js 24.13 or later with SQLite/FTS5, and pnpm 12. From the root of a local copy of this repository:
 
@@ -62,7 +62,7 @@ flowchart TD
 2. **Interpret new evidence.** A background worker receives a bounded batch of events, relevant existing records, and user references. It has no tools. It can propose a new finding, link related decisions, revise a hypothesis, close a task, or leave routine output in the archive without creating a new claim.
 3. **Validate and commit.** PMK checks citations, branch visibility, expected revisions, and size limits. It commits accepted changes and the processing checkpoint together. A failed batch stays pending for retry. These checks establish where a claim came from, not whether the worker interpreted it correctly.
 
-[Pi sessions form a tree](https://docs.pi.dev/latest/session-format). PMK follows the selected entry’s ancestors, not the order of lines in the session file. Switching branches excludes abandoned conclusions; editing a message hides the old text from recall and triggers reprocessing. A fork gets its own live database. PMK does not watch files or inspect Git, so external changes matter only when Pi observes them or you explicitly import them.
+[Pi sessions form a tree](https://docs.pi.dev/latest/session-format). PMK follows the selected entry’s ancestors, not the order of lines in the session file. Switching branches excludes abandoned conclusions; editing a message hides the old text and invalidates work from the first affected batch onward. An edit beyond the processed prefix preserves earlier records and IDs. A fork gets its own live database. PMK does not watch files or inspect Git, so external changes matter only when Pi observes them or you explicitly import them.
 
 ### Linking artifacts to memory
 
@@ -81,6 +81,8 @@ Pi can use two tools:
 - **`pmk_link`** records a reference with a relation, target IDs, and optional locator, version, SHA-256, byte count, or short description. It can target evidence before the worker has interpreted it. Registration itself requires **no additional inference**.
 - **`pmk_recall`** reads memory in either direction. For example, `{"artifact":".campaign/trials/042/receipt.json"}` finds linked history. `{"recordIds":["r87afe51"],"includeArtifacts":true}` finds the references for a record. Use `@recent` to find evidence IDs or `@artifacts` to list associations.
 
+In Code Mode, a nested link is **pending** until Pi saves a successful enclosing result with its structured receipt. Check with `pmk_recall` afterward. A script log or success message is not proof of registration.
+
 An identifier can refer to a hidden path, a URL, or an external system. PMK never opens, uploads, or verifies a resource because it was linked. A supplied digest is a claim, not independent proof. Project tools can also [emit references directly](docs/artifacts.md) without a separate agent call.
 
 ### How memory gets into context
@@ -98,13 +100,15 @@ The first three layers form PMK’s compaction summary. All four share a **20,00
 
 When repeated user messages would overflow the protected layer, PMK can represent consecutive identical short messages once, with a count. All originals remain available through `@anchors`. Distinct requirements are never merged by guesswork.
 
+A later question can reveal something the initial interpretation missed. PMK shows text around the match and can follow a distinctive identifier to another observation. It labels a possible connection rather than assuming it is true. If a conclusion cites imported evidence that disappears on refresh, PMK shows a recheck notice instead of projecting that conclusion as current. A change in closely related evidence can also flag it for review. See [how understanding evolves](docs/architecture.md#how-understanding-evolves).
+
 When the selection omits a detail, Pi can use the read-only `pmk_recall` tool to page through evidence, inspect earlier revisions, or list open work with `@open`. Retrieval is lexical, so a paraphrase can miss an otherwise relevant record.
 
 ### Compaction and recovery
 
-[Pi decides when to compact](https://docs.pi.dev/latest/compaction) and which recent messages to keep. PMK supplies a summary only if it has processed the active history, can preserve user references and tool-call/result pairs, and has enough context space. If checks fail or PMK detects another compaction owner, it defers to Pi.
+When automatic compaction is enabled, PMK can propose an early checkpoint at the end of a turn, before its own allowance runs out. [Pi’s compaction](https://docs.pi.dev/latest/compaction) still handles ordinary threshold, overflow and manual requests. PMK supplies a summary only if it has processed the active history, can preserve user references and tool-call/result pairs, and has enough context space. If checks fail or PMK detects another compaction owner, it defers to Pi.
 
-PMK confirms a checkpoint only after it matches the summary and boundary Pi actually saved. On restart, it reconciles the active branch with committed work and resumes pending batches. Between compactions, it can refresh its own summary for a request without rewriting the session log.
+PMK confirms a checkpoint only after it matches the summary and boundary Pi actually saved. On restart, it reconciles the active branch with committed work and resumes pending batches. Between compactions, PMK keeps protected references near the start of the prompt. It puts changing decisions, open work and recall together at the end, without rewriting the session log. Under pressure it can serve just the references. If even these cannot fit safely, it still stops rather than silently losing constraints.
 
 **Stored does not mean understood.** `/pmk:status` reports evidence coverage separately from pending interpretation. A rejected proposal gets targeted feedback. If it still fails, PMK can try a smaller batch without skipping evidence. A failed extraction gets one retry after a minute. After a second failure, PMK waits at least 15 minutes and for new activity before probing again. Imports share this cooldown. Check `workerHealth.lastFailure`, `metrics.lastRejection` and `contextIssue` to distinguish worker errors from insufficient context space. [Recovery and fallback rules](docs/resilience.md) keep ordinary Pi available without an endless paid retry loop.
 
@@ -149,9 +153,11 @@ flowchart TD
     F -->|Yes| G[Activate the new snapshot atomically]
 ```
 
-Import uses the same extraction and validation pipeline as live sessions, but writes to a separate project snapshot. PMK groups overlapping histories so it can exclude the active session’s own family from project recall. Imported material is historical evidence, not a current instruction or a live view of your project.
+PMK can send several selected documents in one request. The worker selects numbered passages and classifies them. PMK copies the text from each source, keeps citations separate and groups selections by kind rather than asking for a unique label per passage. An unselected passage remains searchable. The confirmation estimates cold requests and cost from the planned groups and assumed token usage, not an invoice or a spending cap. Status distinguishes indexed sources, processed sources, actual calls and reused outcomes.
 
-Import blocks other work. Press **Esc** in the terminal to cancel, then rerun the command to resume unchanged inputs. PMK reuses matching validated work and [retires older snapshots](docs/import-maintenance.md) while protecting the active, previous, and still-open snapshots. PMK leaves original sessions and documents untouched.
+Import shares the live validation and storage pipeline, but writes to a separate project snapshot. PMK groups overlapping histories so it can exclude the active session’s own family from project recall. Imported material is historical evidence, not a current instruction or a live view of your project.
+
+Import blocks other work. During terminal extraction a progress panel shows counts, elapsed request time, retries and reductions without waiting for a command. `/pmk:status` gives more detail, but the terminal can queue commands during an import. Document groups shrink after output pressure or a timeout. Press **Esc** to cancel, then rerun the command to resume unchanged inputs. PMK reuses matching validated work and [retires older snapshots](docs/import-maintenance.md) while protecting the active, previous, and still-open snapshots. PMK leaves original sessions and documents untouched.
 
 ### Design influences and prior work
 

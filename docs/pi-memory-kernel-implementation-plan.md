@@ -1,7 +1,7 @@
 # Pi Memory Kernel
 ## Implementation specification and agent handoff
 
-**Status:** V1 execution contract, amended: automatic zero-configuration semantic memory and scoped project import. Measurements and remaining gaps are tracked in `evaluation.md`.
+**Status:** V1 execution contract, amended: automatic zero-configuration semantic memory, scoped project import and evolving interpretations. Measurements and remaining gaps are tracked in `evaluation.md`.
 **Audience:** Autonomous implementing agent (Astra 6.3 High).  
 **Working name:** `pi-memory-kernel` (`pmk`).  
 **Target:** A production-quality, installable TypeScript extension for the Pi coding agent, with a domain-independent memory core, deterministic tests, offline replay, and live integration validation where credentials are available.
@@ -98,6 +98,17 @@ Principles, in priority order:
 6. Do not rely on an LLM to enforce budgets, import confirmation, branch isolation, or transaction validity. Those are deterministic application invariants.
 7. Keep the hot path inexpensive and stable. Do not introduce an extra model call before every main-agent invocation.
 8. Favor transparent failure over silent information loss. Rollback, raw recall, and explicit degraded states are part of the product.
+
+### 3.1 Amendment: understanding can develop after ingestion
+
+The memory kernel is not required to establish a complete representation of knowledge at ingestion time. It must preserve sufficient evidence and retrieval cues for new interpretations, associations and abstractions to emerge during subsequent experience and reasoning.
+
+1. Preserve experiences independently of their current interpretation. An archive-only outcome must not make a source unsearchable.
+2. Allow retrieval to discover relationships that were not recognized during ingestion. A temporary association is a lead, not evidence of a relationship.
+3. Allow interpretations to evolve without rewriting their underlying evidence. Retain local citations and separately validate any project support against the reader’s authorized snapshot.
+4. Reconstruct working memory according to the present objective. Changing focus or attaching another generation may change the projection without changing the historical record.
+
+Batch boundaries have no semantic meaning. Explicit document imports may pack multiple independent sources into a model-aware request. Require a result for each input, copy selected passages from that source only, preserve independently transferable receipts, and keep recovery and atomic activation. Historical sessions remain isolated. Imported support can require review but cannot alone rewrite a session decision. See the [reasoning cycle](architecture.md#how-understanding-evolves) and [document protocol](import-maintenance.md#document-extraction).
 
 ## 4. Proposed architecture
 
@@ -253,7 +264,7 @@ Worker guidance (include as actual version-controlled prompts):
 
 Deterministic validator checks schema, allowed types, source membership/cutoff, revision preconditions, operation count, field/record size, authority transitions, branch visibility, and protected records. Reject missing/unknown citations and invented references; reject entire atomic batch on incompatible operations or salvage only validated independent operations with explicit per-operation outcomes. Retry invalid JSON/schema at most once with constrained feedback; then mark failed, preserve raw evidence, and schedule bounded recovery. For a rejected multi-piece proposal, one smaller contiguous prefix may be attempted as a separate job under the original deadline, without another repair. Never split on transport errors or skip unprocessed evidence. Imports and live extraction share the runtime circuit. Model semantics cannot be fully verified deterministically: record uncertainty and retain exact evidence for audit. Never label a record verified solely because a model says so.
 
-Limit each record's rendered synopsis (initial ~300 tokens) and well synopsis (~500 tokens); exceptional protected anchors and frontier items use their own policies. Cap operation count (e.g. 32/job), candidate count, worker input (default 16,000 tokens including prompt), worker output (default 4,000), retries, and concurrent workers (1). If a model cannot fit these defaults, scale down. Backpressure must not drop unprocessed evidence or create an unbounded in-memory queue. Persist backlog on disk, expose lag, and process bounded chunks. Synchronous catch-up at compaction has strict time/chunk limits; see section 8.
+Limit each record's rendered synopsis (initial ~300 tokens) and well synopsis (~500 tokens); exceptional protected anchors and frontier items use their own policies. Cap operation count (e.g. 32/job), candidate count, worker input (default 16,000 tokens including prompt), worker output (default 4,000), retries, and concurrent workers (1). These are live and historical-session defaults, enforced conservatively in serialized UTF-8 bytes. Explicit document groups instead use model-scaled limits up to 160,000 input and 32,000 output bytes, at most 128 pieces and at most 32 selections per window. If a model cannot fit these defaults, scale down. Backpressure must not drop unprocessed evidence or create an unbounded in-memory queue. Persist backlog on disk, expose lag, and process bounded chunks. Synchronous catch-up at compaction has strict time/chunk limits; see section 8.
 
 ### 6.3 Semantic consolidation examples (fixtures)
 
@@ -488,6 +499,10 @@ Test exact public surface, session-only discovery, explicit additive file, direc
 ### 13.4 Long-horizon stress test
 
 Generate at least 100,000 synthetic source entries with many repeated and novel events, distractors, interleaved topics, contradictory observations, changes in focus and at least 100 simulated compaction checkpoints. Use fake worker, fixed random seed, streaming replay, and verify archive growth with a flat bounded projection. Do not allocate an in-memory copy of the entire history in the normal hot path. Record elapsed time, peak RSS, DB size, worker prompt maxima, cached-projection and retrieval-refresh latency, cache bytes/entry maxima, cache hit/refresh counts, and maximum managed budget. Repeat a smaller workload under fault injection. Run the reference exports if present; report their actual results separately from synthetic stress.
+
+## Field amendment: continuity under pressure
+
+See `docs/field-remediation.md`. When Pi permits automatic compaction, a completed-turn draft may request an early checkpoint using Pi’s own cut finder before managed capacity collapses. Require edited tool-pair safety, full evidence coverage and persisted-ancestry confirmation. Keep only protected state in the early request header, with a single budgeted late block for changing interpretations and recall. During a pressure transition only the protected directory may use a 5% safety margin, never the output reserve. Preserve unaffected job chains through edits. Nested PMK results require structured finalization on the enclosing result; mixed wrapper prose is not fresh evidence. Document selections carry only a passage number and kind, with deterministic local topic buckets. None of these changes relax the gates below.
 
 ## 14. Acceptance criteria and definition of done
 

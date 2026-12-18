@@ -38,6 +38,12 @@ Supply 1–8 targets in total. PMK rejects unknown fields, invalid targets, cont
 
 `pmk_link` prepares an unverified receipt. Only a successful, finalized Pi tool result on the selected branch makes it durable. A rejected or cancelled call creates no association. Identical active registrations are deduplicated. The receipt is stored in Pi result details, not in the worker prompt. PMK indexes it transactionally with the event. The link call and receipt alone add no extraction work; ordinary surrounding messages and main-agent tool calls may still cost money.
 
+## Nested calls
+
+Pi 1.10 Code Mode stores the outer result, not a separate entry per child. PMK binds completed child calls to the parent call ID, validates structured receipts and attaches at most eight targets in total to `details.pmkNested` on the successful parent. Until that result is finalized, the registration is pending. A failed, cancelled or abandoned parent cannot register a link. More deeply nested PMK calls are refused. Neither wrapper output nor `nestedCalls` argument previews are parsed as registrations.
+
+A result containing a memory call is not itself fresh evidence. Only a complete non-memory child's text block also present verbatim in the visible outer output can be separated out, using bounded spans and digest checks. Transformed, inseparable or truncated output is conservatively omitted. This is call-level isolation, not tracking arbitrary later copies of text by an agent or another script.
+
 ## Retrieval and history
 
 - Link lookups return one target per row with an `artifacts` array containing the metadata, `via`, `linkId`, `registeredAt`, `evidence`, optional original `target`, and `superseded`. A single evidence piece can support several records, so a link may occur on several rows. A relation states an association, **not** proof of every conclusion citing that source.

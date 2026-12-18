@@ -2,6 +2,13 @@ import { setImmediate as yieldLoop } from "node:timers/promises";
 import { remapLinks } from "./artifacts.js";
 import type { Config } from "./config.js";
 import { discover, type ImportSelection, ManifestError, readDocument, selected } from "./discovery.js";
+import {
+  DocumentEstimate,
+  DocumentExtraction,
+  documentInstruction,
+  documentLimits,
+  documentRetry,
+} from "./documents.js";
 import { type Audience, Generations, type Progress, type Snapshot } from "./generations.js";
 import { Kernel } from "./kernel.js";
 import { clean, cost, hash, type Source, toSource } from "./source.js";
@@ -38,6 +45,10 @@ export interface Plan {
   bytes: number;
   estimatedCalls: number;
   estimatedUSD: number | null;
+  estimatedInput: number;
+  estimatedOutput: number;
+  denseOutput?: number;
+  denseUSD?: number | null;
   worker: string;
   resume: boolean;
 }
@@ -125,6 +136,8 @@ function policyKey({ worker, config: c }: ImportOptions) {
       "pmk-import/1",
       protocol,
       hash(instruction),
+      hash(documentInstruction),
+      documentLimits(worker),
       c,
       worker.name,
       worker.contextWindow,
@@ -150,7 +163,7 @@ async function fastCheck(scope: Scope, o: ImportOptions) {
   o.signal.throwIfAborted();
   return inputKey(scope, policyKey(o), digests, docs);
 }
-async function inventory(options: ImportOptions, scope: Scope, prior: Snapshot) {
+async function inventory(options: ImportOptions, scope: Scope, prior: Snapshot, resume?: Progress) {
   const { signal, config: c } = options;
   const group = new Families(),
     owners = new Map<string, { id: string; copies: number; size: number }>(),
@@ -195,6 +208,10 @@ async function inventory(options: ImportOptions, scope: Scope, prior: Snapshot) 
   }
   const files = [],
     docs: Snapshot["documents"] = [];
+  const estimate = new DocumentEstimate(options.worker);
+  // The generation key is only known after inventory. Price a previously
+  // reduced limit too, without reading the selected files a second time.
+  const reduced = resume?.pieceLimit ? new DocumentEstimate(options.worker, resume.pieceLimit) : undefined;
   let added = 0,
     modified = 0,
     unchanged = 0;
@@ -215,6 +232,8 @@ async function inventory(options: ImportOptions, scope: Scope, prior: Snapshot) 
     if (before) modified++;
     else added++;
     docs.push({ path, digest, policy });
+    estimate.add(path, `${path}\n${text}`);
+    reduced?.add(path, `${path}\n${text}`);
     unique++;
     bytes += cost(path) + 1 + cost(text) + 80;
   }
@@ -244,6 +263,7 @@ async function inventory(options: ImportOptions, scope: Scope, prior: Snapshot) 
     removed,
     unchanged,
     files: added + modified + unchanged,
+    estimate: (reduced && resume?.generation === fingerprint ? reduced : estimate).finish(),
   };
 }
 
@@ -378,12 +398,12 @@ export async function bootstrap(o: ImportOptions) {
       current.inputDigest === (await fastCheck(scope, o))
     ) {
       catalog.collect();
-      const unchanged = { ...current, calls: 0, reused: 0 };
+      const unchanged = { ...current, calls: 0, reused: 0, repairs: 0, reductions: 0 };
       catalog.report(unchanged);
       o.report?.(unchanged);
       return { key: current.generation, changed: false };
     }
-    const manifest = await inventory(o, scope, catalog.snapshot);
+    const manifest = await inventory(o, scope, catalog.snapshot, current);
     return await runImport(o, scope, manifest, catalog, input, output);
   } finally {
     catalog.close();
@@ -401,7 +421,12 @@ async function runImport(
   const key = manifest.fingerprint,
     previous = catalog.active,
     prior = catalog.progress;
-  let progress: Progress = { phase: "discovering", generation: key };
+  let progress: Progress = {
+    phase: "discovering",
+    generation: key,
+    pieceLimit: prior?.generation === key ? prior.pieceLimit : undefined,
+    retry: prior?.generation === key ? (documentRetry(prior.batch) ?? prior.retry) : undefined,
+  };
   let counts = { calls: 0, reused: 0 };
   const update = (p: Partial<Progress>) => {
     progress = { ...progress, ...p, ...counts };
@@ -414,6 +439,8 @@ async function runImport(
     if (previous === key) {
       update({
         ...(prior?.generation === key ? prior : {}),
+        repairs: 0,
+        reductions: 0,
         phase: "active",
         generation: key,
         inputDigest: manifest.inputDigest,
@@ -426,16 +453,21 @@ async function runImport(
       update({ phase: "empty", total: 0 });
       return { key: previous, changed: false };
     }
-    const estimatedCalls = !unique
-      ? 0
-      : Math.max(
-          Math.ceil(bytes / (input * 0.55)),
-          scope.sessions.length + manifest.docs.length,
-          Math.ceil(unique / 128),
-        );
-    const estimatedUSD = o.price
-      ? (estimatedCalls * (o.price.input * input + o.price.output * output)) / 1000000
-      : null;
+    const docs = scope.roots.length > 0;
+    const estimatedCalls = docs
+      ? manifest.estimate.calls
+      : unique
+        ? Math.max(Math.ceil(bytes / (input * 0.55)), scope.sessions.length, Math.ceil(unique / 128))
+        : 0;
+    // Cold, no-retry planning assumptions, not model limits or a billing cap.
+    const estimatedInput = Math.ceil(
+      (docs ? manifest.estimate.input : bytes + estimatedCalls * cost(instruction)) / 3,
+    );
+    const estimatedOutput = Math.ceil((docs ? manifest.estimate.output : (estimatedCalls * output) / 2) / 3);
+    const price = (tokens: number) =>
+      o.price ? (o.price.input * estimatedInput + o.price.output * tokens) / 1000000 : null;
+    const estimatedUSD = price(estimatedOutput);
+    const denseOutput = Math.ceil(manifest.estimate.denseOutput / 3);
     const plan = {
       root: scope.root,
       sessions: scope.sessions.length,
@@ -452,6 +484,9 @@ async function runImport(
       bytes,
       estimatedCalls,
       estimatedUSD,
+      estimatedInput,
+      estimatedOutput,
+      ...(docs ? { denseOutput, denseUSD: price(denseOutput) } : {}),
       worker: worker.name,
       resume: prior?.generation === key,
     };
@@ -471,7 +506,7 @@ async function runImport(
     const results = catalog.results(manifest.policy);
     const store = catalog.stage(key);
     if (!store) {
-      update({ phase: "validating", indexed: unique });
+      update({ phase: "validating", indexed: unique, processed: unique });
       await unchanged();
     } else {
       try {
@@ -484,8 +519,21 @@ async function runImport(
           () => store.origin(store.pending(1)[0].id)?.session,
         );
         counts = cache.counts;
-        const kernel = new Kernel(store, c, cache.worker, true);
-        let indexed = 0,
+        const documents = docs
+          ? new DocumentExtraction(
+              worker,
+              c,
+              manifest.policy,
+              results,
+              counts,
+              update,
+              progress.pieceLimit,
+              progress.retry,
+            )
+          : undefined;
+        const kernel = new Kernel(store, c, cache.worker, true, documents);
+        let batches = 0,
+          indexed = 0,
           lane: string | undefined,
           buffer: Source[] = [];
         const flush = () => {
@@ -496,10 +544,25 @@ async function runImport(
         };
         const drain = async () => {
           flush();
-          let batches = 0;
+          const completed = () => {
+            const next = store.pending(1)[0];
+            return next ? Math.max(0, Math.floor(next.pos / 1000000) - retained - 1) : indexed;
+          };
+          if (docs) update({ indexed, processed: completed() });
           while (store.pending(1).length) {
             signal.throwIfAborted();
-            requireValid(await (o.runBatch ? o.runBatch(kernel, () => counts.calls) : kernel.run(signal)));
+            try {
+              requireValid(await (o.runBatch ? o.runBatch(kernel, () => counts.calls) : kernel.run(signal)));
+            } finally {
+              // Include repairs and paid attempts even on rejection or cancellation.
+              progress = {
+                ...progress,
+                repairs: kernel.metrics.retries,
+                reductions: kernel.metrics.reductions,
+                workerMax: kernel.metrics.inputMax,
+                processed: completed(),
+              };
+            }
             signal.throwIfAborted();
             cache.accepted();
             batches++;
@@ -507,18 +570,14 @@ async function runImport(
               kernel.advance();
               const p = kernel.project();
               requireValid(!p.blocked && p.used <= c.managedMaxTokens);
-              update({
-                indexed,
-                projectionMax: kernel.metrics.maxManaged,
-                workerMax: kernel.metrics.inputMax,
-              });
               await yieldLoop();
             }
+            update({ indexed, projectionMax: kernel.metrics.maxManaged });
           }
         };
-        update({ phase: "extracting", indexed: 0 });
+        update({ phase: "extracting", indexed: 0, processed: 0 });
         // Keep unselected snapshots local: never open the original files or send
-        // them back to a worker. Each document is a separate inference lane.
+        // them back to a worker. Documents share transport, not receipts.
         let retained = 0,
           parentId: string | null = null;
         if (previous && (manifest.retained.size || (scope.roots.length && manifest.snapshot.history))) {
@@ -545,7 +604,7 @@ async function runImport(
           signal.throwIfAborted();
           if (!s) continue;
           const next = s.origin!.session;
-          if (lane && lane !== next) await drain();
+          if (!docs && lane && lane !== next) await drain();
           lane = next;
           buffer.push(s);
           indexed++;
@@ -563,6 +622,7 @@ async function runImport(
         update({
           phase: "validating",
           indexed,
+          processed: indexed,
           projectionMax: kernel.metrics.maxManaged,
           workerMax: kernel.metrics.inputMax,
         });
