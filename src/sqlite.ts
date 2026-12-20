@@ -7,7 +7,7 @@ import type { FailureCode } from "./worker.js";
 const schema = `
 CREATE TABLE state(session TEXT PRIMARY KEY,generation INTEGER NOT NULL);
 CREATE TABLE source(id TEXT PRIMARY KEY,parent TEXT REFERENCES source,role TEXT,digest TEXT,target TEXT REFERENCES source,time TEXT,cp TEXT);
-CREATE TABLE piece(pid INTEGER PRIMARY KEY,id TEXT REFERENCES source,part INTEGER,body TEXT,digest TEXT, UNIQUE(id,part));
+CREATE TABLE piece(pid INTEGER PRIMARY KEY,id TEXT REFERENCES source,part INTEGER,body TEXT,digest TEXT,omission TEXT CHECK(omission IN ('excluded','image','truncated')), UNIQUE(id,part));
 CREATE VIRTUAL TABLE raw USING fts5(body,content=piece,content_rowid=pid);
 CREATE TABLE edits(pos INTEGER PRIMARY KEY,id TEXT UNIQUE REFERENCES source,target TEXT REFERENCES source);
 CREATE TABLE path(pos INTEGER PRIMARY KEY,id TEXT UNIQUE REFERENCES source);
@@ -44,11 +44,11 @@ export function ensureSchema(db: DatabaseSync, ddl?: string) {
   const version = db.prepare("PRAGMA user_version").get()?.user_version;
   const app = db.prepare("PRAGMA application_id").get()?.application_id;
   const pmk = 0x504d4b; // ASCII "PMK"
-  if (app === pmk && version === 1) return false;
+  if (app === pmk && version === 2) return false;
   if (!ddl || app !== 0 || version !== 0 || db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get())
     throw Error("unsupported database schema");
   db.exec(ddl);
-  db.exec(`PRAGMA application_id=${pmk};PRAGMA user_version=1`);
+  db.exec(`PRAGMA application_id=${pmk};PRAGMA user_version=2`);
   return true;
 }
 // Both ends must be visible, including the registration itself. Project
@@ -57,7 +57,7 @@ const visibleLinks = `artifact b JOIN path x ON x.id=b.entry JOIN live l ON b.pi
 const activeLink = `NOT EXISTS (SELECT 1 FROM edits WHERE target=b.entry)`;
 const replaced = `EXISTS(SELECT 1 FROM artifact newer JOIN path z ON z.id=newer.entry
   WHERE newer.prior=b.key AND NOT EXISTS(SELECT 1 FROM edits WHERE target=newer.entry))`;
-const cols = "l.n pos,p.id,p.part,p.body text,p.digest,l.role";
+const cols = "l.n pos,p.id,p.part,p.body text,p.digest,l.role,p.omission";
 const valid = "v.status NOT IN ('superseded','contradicted','stale','resolved')";
 const read = (r: Record<string, unknown>): RecordVersion => JSON.parse(String(r.data));
 const data = "v.data";
@@ -82,6 +82,9 @@ export class SqliteStore implements MemoryStore {
   private sql = new Map<string, StatementSync>();
   private nested = false;
   policy = 0;
+  // Runtime only. Generation fences edits/navigation; reactivation of an
+  // already stored descendant may also restore previously committed jobs.
+  frontierRevision = 0;
   generation = 0;
   constructor(
     file: string,
@@ -188,7 +191,7 @@ export class SqliteStore implements MemoryStore {
       const origin: Origin = JSON.parse(String(row.data));
       if (!keep(origin)) continue;
       const id = String(row.id);
-      const parts = previous.all("SELECT body,digest FROM piece WHERE id=? ORDER BY part", id);
+      const parts = previous.all("SELECT body,digest,omission FROM piece WHERE id=? ORDER BY part", id);
       if (parts.some((p) => hash(p.body) !== p.digest)) throw Error("invalid retained evidence");
       const links: Source["links"] = [];
       for (const r of previous.all("SELECT key,data,fingerprint FROM artifact WHERE entry=?", id)) {
@@ -203,6 +206,7 @@ export class SqliteStore implements MemoryStore {
         role: String(row.role),
         time: row.time == null ? undefined : String(row.time),
         text: parts.map((p) => p.body).join(""),
+        omission: parts[0]?.omission ?? undefined,
         links,
       });
       parentId = id;
@@ -316,6 +320,7 @@ export class SqliteStore implements MemoryStore {
           s.parentId,
           s.role,
           s.text,
+          s.omission,
           s.target,
           s.checkpoint,
           s.origin,
@@ -353,11 +358,12 @@ export class SqliteStore implements MemoryStore {
         for (const body of split(s.text)) {
           if (i >= 1000000) throw Error("source too large");
           const pid = this.run(
-            "INSERT INTO piece(id,part,body,digest) VALUES(?,?,?,?)",
+            "INSERT INTO piece(id,part,body,digest,omission) VALUES(?,?,?,?,?)",
             s.id,
             i++,
             body,
             hash(body),
+            s.omission ?? null,
           ).lastInsertRowid;
           this.run("INSERT INTO raw(rowid,body) VALUES(?,?)", pid, body);
         }
@@ -380,6 +386,7 @@ export class SqliteStore implements MemoryStore {
       }
       if (existing) {
         this.restore();
+        this.frontierRevision++;
         this.policy++;
       }
       if (s.checkpoint) {
@@ -399,17 +406,12 @@ export class SqliteStore implements MemoryStore {
       if (!link) continue;
       const ref = link.evidence;
       const p = this.one(
-        "SELECT p.pid,p.body FROM piece p JOIN live l USING(pid) WHERE p.id=? AND p.part=? AND p.digest=?",
+        "SELECT p.pid,p.body text,p.omission FROM piece p JOIN live l USING(pid) WHERE p.id=? AND p.part=? AND p.digest=?",
         ref.id,
         ref.part,
         ref.digest,
       );
-      if (
-        !p ||
-        hash(p.body) !== ref.digest ||
-        /\[(?:excluded|redacted)\]/.test(p.body) ||
-        (link.via === "tool") !== (s.id === ref.id)
-      )
+      if (!p || hash(p.text) !== ref.digest || p.omission || (link.via === "tool") !== (s.id === ref.id))
         continue;
       if (s.origin && this.origin(ref.id)?.family !== s.origin.family) continue;
       const key = fingerprint(link);
@@ -592,16 +594,16 @@ export class SqliteStore implements MemoryStore {
     ).map(checked);
   }
   anchorRuns(limit: number) {
-    // Only consecutive identical single-piece sources. Keep each original in @anchors.
+    // Identical incomplete text need not mean identical requirements. Never fold it.
     return this.all(
       `WITH users AS (
-      SELECT ${cols},CASE WHEN NOT EXISTS(SELECT 1 FROM piece more WHERE more.id=p.id AND more.part=1) THEN p.digest END whole
+      SELECT ${cols},CASE WHEN p.omission IS NULL AND NOT EXISTS(SELECT 1 FROM piece more WHERE more.id=p.id AND more.part=1) THEN p.digest END whole
       FROM live l JOIN piece p USING(pid) WHERE l.role='user' AND p.part=0
     ), boundaries AS (
       SELECT *,CASE WHEN whole=lag(whole) OVER(ORDER BY pos) THEN 0 ELSE 1 END boundary FROM users
     ), grouped AS (
       SELECT *,sum(boundary) OVER(ORDER BY pos) run FROM boundaries
-    ) SELECT max(pos) pos,id,part,text,digest,role,count(*) repeats FROM grouped GROUP BY run ORDER BY pos DESC LIMIT ?`,
+    ) SELECT max(pos) pos,id,part,text,digest,role,omission,count(*) repeats FROM grouped GROUP BY run ORDER BY pos DESC LIMIT ?`,
       bound(limit),
     ).map((row) => ({ ...checked(row), repeats: Number(row.repeats) }));
   }
@@ -861,6 +863,7 @@ export class SqliteStore implements MemoryStore {
       );
       this.install(j.end, j.key);
       if (changes.length) this.policy++;
+      if (changes.some((r) => ["task", "obligation", "hypothesis"].includes(r.kind))) this.frontierRevision++;
     });
   }
   saveCheckpoint(c: Checkpoint) {

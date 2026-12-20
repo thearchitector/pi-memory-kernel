@@ -20,4 +20,5 @@ jobs:
       - run: pnpm smoke
       - run: pnpm replay --worker=fake --allow-local tests/sample.jsonl
       - run: pnpm evaluate
+      - run: pnpm opportunities
       - run: pnpm stress && pnpm stress 5000 --fault

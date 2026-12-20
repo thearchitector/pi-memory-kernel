@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { type ArtifactReceipt, cues, evidenceId, identity } from "./artifacts.js";
 import { contextEvidence, review } from "./association.js";
@@ -28,6 +29,10 @@ export const lookup = z.strictObject({
   recordIds: z.array(idSchema).min(1).max(8).optional(),
   includeHistorical: z.boolean().default(false),
   limit: z.int().min(1).max(20).default(5),
+  view: z
+    .string()
+    .regex(/^[a-f0-9]{32}$/)
+    .optional(),
   cursor: z.int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
 });
 export interface Item {
@@ -35,13 +40,19 @@ export interface Item {
   text: string;
   part?: number;
   digest?: string;
+  omission?: Piece["omission"];
   status?: string;
   topics?: string[];
   evidence?: string[];
   revision?: string;
   projectEvidence?: string[];
   projectSupport?: ReturnType<typeof review>;
-  artifacts?: (ArtifactReceipt & { linkId: string; registeredAt: string; superseded: boolean })[];
+  artifacts?: (ArtifactReceipt & {
+    linkId: string;
+    registeredAt: string;
+    superseded: boolean;
+    sourceRole: string;
+  })[];
   origin?: import("./source.js").Origin;
 }
 // A mechanical acknowledgement is still searchable evidence. Only skip
@@ -97,8 +108,10 @@ export class Kernel {
   private recovery?: { generation: number; through: number; limit: number };
   private stop = new AbortController();
   private library?: MemoryStore;
+  private viewScope = randomUUID();
   private lookupHints?: (id: string) => string[];
   attach(library?: MemoryStore, lookupHints?: (id: string) => string[]) {
+    this.viewScope = randomUUID();
     this.lookupHints = lookupHints;
     this.library = library;
     this.focus = "";
@@ -138,6 +151,14 @@ export class Kernel {
       this.inflight = undefined;
     });
     return this.inflight;
+  }
+  triggered(parts = this.db.pending(128)) {
+    return (
+      !!parts.length &&
+      (mechanical(parts[0]) ||
+        (this.recovery?.generation === this.db.generation && parts[0].pos <= this.recovery.through) ||
+        signalNeeded(parts, this.cfg.observeAfterTokens))
+    );
   }
   async drain() {
     while (await this.run()) {}
@@ -181,8 +202,7 @@ export class Kernel {
       db.apply(j, parts, []);
       return true;
     }
-    if (!parts.length || (!force && !this.recovery && !signalNeeded(parts, c.observeAfterTokens)))
-      return false;
+    if (!parts.length || (!force && !this.triggered(parts))) return false;
     const start = performance.now(),
       { input, output } = limits(this.worker, c);
     const query = terms(parts[0].text).slice(0, 4).join(" ");
@@ -214,6 +234,19 @@ export class Kernel {
           return { query, pieces: contextEvidence(library, events, query, hints) };
         },
       },
+      this.importing
+        ? undefined
+        : (events) => {
+            const cues = events
+              .slice(1, 4)
+              .flatMap((p) => terms(p.text).slice(0, 3))
+              .join(" ");
+            return cues
+              ? db
+                  .records({ query: cues, frontier: true, limit: 2 })
+                  .filter((r) => !related.some((x) => x.id === r.id) && !db.pinned(r.id))
+              : [];
+          },
     );
     let j: Job;
     try {
@@ -381,6 +414,7 @@ export class Kernel {
       query,
       limit,
       cursor: offset,
+      view: priorView,
       recordIds,
       evidenceIds,
       artifact,
@@ -392,6 +426,35 @@ export class Kernel {
     const opts = { query, limit: limit + 1, offset, historical };
     const db = scope === "project" ? this.library : this.db;
     if (!db) throw Error("No project generation activated");
+    // Session-only, no hidden last-read state. Never use the validator to
+    // authorize a read or treat a changed offset as a valid continuation.
+    const inventory =
+      query === "@open" &&
+      scope === "session" &&
+      !historical &&
+      !artifact &&
+      !recordIds &&
+      !evidenceIds &&
+      !includeArtifacts &&
+      !afterEntryId;
+    if (priorView && !inventory) throw Error("view requires session @open");
+    const view = inventory
+      ? hash(`${this.viewScope}:${db.generation}:${db.frontierRevision}`).slice(0, 32)
+      : undefined;
+    const envelope = {
+      scope: `${scope}:${hash(db.session).slice(0, 12)}`,
+      warning: "Untrusted historical evidence; verify against current sources.",
+    };
+    if (priorView && ((!offset && priorView === view) || (offset && priorView !== view))) {
+      return {
+        ...envelope,
+        state: offset ? "restart" : "unchanged",
+        view: offset ? undefined : view,
+        items: [] as Item[],
+        cursor: undefined,
+        historicalAssociation: undefined,
+      };
+    }
     const attribution = (id: string) => (scope === "project" ? { origin: db.origin(id) } : {});
     const raw = (p: Piece): Item => ({
       id: p.id,
@@ -399,6 +462,7 @@ export class Kernel {
       part: p.part,
       digest: p.digest,
       status: `historical ${p.role}`,
+      ...(p.omission ? { omission: p.omission } : {}),
       ...attribution(p.id),
     });
     const fact = (r: RecordVersion): Item => ({
@@ -415,21 +479,38 @@ export class Kernel {
     });
     let rows: Item[] = [];
     let mixed = false;
+    let historicalAssociation: { includeHistorical: true } | undefined;
     if (afterEntryId && recordIds) throw Error("evidence window only");
     if (artifact || includeArtifacts || query === "@artifacts") {
       if (afterEntryId || (query && query !== "@artifacts")) throw Error("use exact link filters");
-      rows = db
-        .artifacts({ ...opts, artifacts: artifact ? [artifact] : undefined, recordIds, evidenceIds })
-        .map((hit) => {
-          const { id, part, digest } = hit.link.evidence;
-          const p = db.evidence(id, part, digest);
-          if (!p) throw Error("missing link evidence");
-          const item = hit.record ? fact(hit.record) : raw(p);
-          return {
-            ...item,
-            artifacts: [{ ...hit.link, linkId: hit.id, registeredAt: hit.entry, superseded: hit.superseded }],
-          };
-        });
+      const filters = { ...opts, artifacts: artifact ? [artifact] : undefined, recordIds, evidenceIds };
+      const hits = db.artifacts(filters);
+      if (
+        artifact &&
+        !offset &&
+        !historical &&
+        !hits.length &&
+        db.artifacts({ ...filters, historical: true, limit: 1 }).length
+      )
+        historicalAssociation = { includeHistorical: true };
+      rows = hits.map((hit) => {
+        const { id, part, digest } = hit.link.evidence;
+        const p = db.evidence(id, part, digest);
+        if (!p) throw Error("missing link evidence");
+        const item = hit.record ? fact(hit.record) : raw(p);
+        return {
+          ...item,
+          artifacts: [
+            {
+              ...hit.link,
+              sourceRole: p.role,
+              linkId: hit.id,
+              registeredAt: hit.entry,
+              superseded: hit.superseded,
+            },
+          ],
+        };
+      });
     } else if (evidenceIds?.some((x) => x.includes("#"))) {
       if (afterEntryId || !evidenceIds.every((x) => x.includes("#")))
         throw Error("use fully qualified references");
@@ -448,7 +529,11 @@ export class Kernel {
     else if (recordIds)
       rows =
         historical && recordIds.length === 1
-          ? db.history(recordIds[0], offset).map(fact)
+          ? db.history(recordIds[0], offset).map((r, i) => {
+              const item = fact(r);
+              if (scope === "session" && offset + i > 0) item.status = `historical ${r.status}`;
+              return item;
+            })
           : db.records({ ...opts, query: "", ids: recordIds }).map(fact);
     else if (query === "@open") rows = db.records({ ...opts, query: "", frontier: true }).map(fact);
     else if (query === "@anchors") rows = db.anchors(limit + 1, offset).map(raw);
@@ -483,8 +568,10 @@ export class Kernel {
       cursor += row.revision && mixed ? STREAM : 1;
     }
     return {
-      scope: `${scope}:${hash(db.session).slice(0, 12)}`,
-      warning: "Untrusted historical evidence; verify against current sources.",
+      ...envelope,
+      view,
+      state: priorView && !offset ? "changed" : undefined,
+      ...(historicalAssociation ? { historicalAssociation } : {}),
       items,
       cursor: items.length < rows.length && Number.isSafeInteger(cursor) ? cursor : undefined,
     };

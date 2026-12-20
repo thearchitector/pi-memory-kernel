@@ -24,7 +24,8 @@ import { headroom, RECALL_WRAP, SUMMARY_WRAP } from "./projection.js";
 import { cost, hash, toSource } from "./source.js";
 import { SqliteStore } from "./sqlite.js";
 import { formatStatus } from "./status.js";
-import { type FailureCode, type Worker, WorkerFailure } from "./worker.js";
+import { normalization } from "./text.js";
+import { abortable, type FailureCode, type Worker, WorkerFailure } from "./worker.js";
 
 const marker = "pmk:recall:v1";
 const retryDelay = 60_000;
@@ -126,6 +127,10 @@ export class Runtime {
   }
   private leaf: string | null = null;
   private owned?: string;
+  private matchingPolicy = false;
+  private checkpointPolicy(key: string) {
+    return hash(JSON.stringify([normalization, this.c.exclude, key]));
+  }
   private transient?: string;
   // Last visible piece inherited on this branch, not a moving queue tail.
   private recoveryThrough?: number;
@@ -202,6 +207,11 @@ export class Runtime {
       s.checkpoint?.key === owner(e.parentId, e.firstKeptEntryId, e.summary) && e.summary.startsWith("PMK/1")
         ? e.summary
         : undefined;
+    // A valid Pi marker proves ownership, not that this summary was made
+    // under the current indexing and exclusion policy.
+    this.matchingPolicy =
+      !!s.checkpoint &&
+      (e.details as { pmkPolicy?: unknown })?.pmkPolicy === this.checkpointPolicy(s.checkpoint.key);
     if (e.fromHook && !this.owned) {
       this.otherOwner = true;
       this.kernel.abort();
@@ -530,7 +540,12 @@ export class Runtime {
       if (early) this.draft = key;
       else this.candidate = key;
       return {
-        compaction: { summary: p.summary, firstKeptEntryId: kept, tokensBefore, details: { pmk: key } },
+        compaction: {
+          summary: p.summary,
+          firstKeptEntryId: kept,
+          tokensBefore,
+          details: { pmk: key, pmkPolicy: this.checkpointPolicy(key) },
+        },
       };
     } catch {
       return decline("checkpoint unavailable");
@@ -559,7 +574,50 @@ export class Runtime {
       this.post = true;
     }
   }
+  // Only the full transcript tells us if the inherited summary is safe.
+  // Join work already in progress, never start or cancel a worker for a request.
+  private async joinRecovery(e: ContextWithSystemEvent, ctx: Context) {
+    const generation = this.db.generation,
+      leaf = this.leaf;
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), Math.min(15000, this.c.compactionCatchUpTimeoutMs));
+    const signal = AbortSignal.any([
+      deadline.signal,
+      this.controller.signal,
+      ...(ctx.signal ? [ctx.signal] : []),
+    ]);
+    try {
+      while (this.recoveryThrough !== undefined && this.extraction) {
+        if (!(await abortable(this.extraction, signal))) break;
+      }
+    } catch {
+      // Expiry is not a worker failure. Admission still requires a safe projection.
+    } finally {
+      clearTimeout(timer);
+    }
+    if (
+      !this.active ||
+      this.blocked ||
+      !this.access.valid(ctx) ||
+      ctx.signal?.aborted ||
+      generation !== this.db.generation ||
+      leaf !== ctx.sessionManager.getLeafId()
+    ) {
+      ctx.abort();
+      return;
+    }
+    return this.context(e, ctx);
+  }
+  request(e: ContextWithSystemEvent, ctx: Context) {
+    const result = this.admit(e, ctx, true);
+    if (result === "join") return this.joinRecovery(e, ctx);
+    return result;
+  }
   context(e: ContextWithSystemEvent, ctx: Context) {
+    const result = this.admit(e, ctx, false);
+    if (result !== "join") return result;
+  }
+  private admit(e: ContextWithSystemEvent, ctx: Context, join: boolean) {
     if (this.blocked) {
       ctx.abort();
       return;
@@ -599,13 +657,18 @@ export class Runtime {
         ctx.model?.maxTokens,
       );
       budget = Math.max(budget, Math.min(this.c.anchorsMaxTokens, safe));
-      this.totals.pressureRequests++;
     }
+    const unsafe =
+      owned &&
+      this.recoveryThrough !== undefined &&
+      (!this.matchingPolicy || this.db.epoch || cost(this.owned!) + SUMMARY_WRAP > budget);
+    if (unsafe && join && this.extraction && !ctx.signal?.aborted) return "join" as const;
+    if (bridge) this.totals.pressureRequests++;
     Object.assign(this.totals, estimate, { managed: 0, managedBudget: budget });
     // A fork or a missing sidecar can inherit a PMK checkpoint before its
     // evidence has been reprocessed. Never replace it with an empty frontier.
     if (owned && this.recoveryThrough !== undefined) {
-      if (this.db.epoch || cost(this.owned!) + SUMMARY_WRAP > budget) {
+      if (unsafe) {
         this.contextWarning(ctx, recoveryPending);
         ctx.abort();
       } else {
@@ -716,6 +779,21 @@ export class Runtime {
       evidenceLag: this.evidenceLag(ctx),
       semanticCoverage,
       semanticLag,
+      extractionState: !semanticLag
+        ? "covered"
+        : this.extraction
+          ? "running"
+          : this.blocked
+            ? "deferred by import"
+            : this.workerFailures
+              ? "deferred by worker health"
+              : stats.failures
+                ? "failed job pending"
+                : this.recoveryThrough !== undefined
+                  ? "recovering"
+                  : this.kernel.triggered()
+                    ? "ready"
+                    : "below trigger",
       workerHealth: {
         state,
         consecutiveFailures: this.workerFailures,

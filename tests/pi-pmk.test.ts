@@ -35,6 +35,102 @@ test("PMK installed in Pi: compact a split batch, resume, recall, and preserve p
   );
   assert.doesNotMatch(readFileSync(file, "utf8"), /PMK\/1 recall/);
 });
+
+for (const [input, omission] of [
+  ["Review task scheduling.", undefined],
+  ["Review task-scheduling.", undefined],
+  ["Review [redacted] in the report.", undefined],
+  ["Keep [excluded] and [image omitted] literal.", undefined],
+  ["Keep the limit. token=Hush12345678", undefined],
+  ["Do not publish violet-canary", "excluded"],
+] as const) {
+  test(`owned checkpoint accepts and retains user source: ${input}`, async (t) => {
+    const prompts: string[] = [];
+    const summaries: string[] = [];
+    const { runtime, prompt, requests, bind } = await fixture(
+      t,
+      [
+        pmk,
+        (pi) => {
+          pi.on("context_with_system", (e) => {
+            const summary = e.messages.find((m) => m.role === "compactionSummary");
+            if (summary) summaries.push(summary.summary);
+          });
+        },
+      ],
+      {
+        keep: 128,
+        exclude: ["violet-canary"],
+        beforeExtraction: async (p) => {
+          prompts.push(p);
+        },
+      },
+    );
+    await prompt("keep seed 179", readBatch("alpha", "beta"), "ready");
+    const latest = () => runtime.session.sessionManager.getBranch().findLast((e) => e.type === "compaction")!;
+    await runtime.session.compact();
+    assert.ok(latest().fromHook);
+    const first = latest().id;
+    const before = requests.length;
+    await prompt(input, "received");
+    await prompt("continue", "continuing");
+    assert.equal(requests.length, before + 2);
+    const entry = runtime.session.sessionManager
+      .getBranch()
+      .find(
+        (e) =>
+          e.type === "message" &&
+          e.message.role === "user" &&
+          JSON.stringify(e.message.content).includes(input),
+      )!;
+    const check = (summary: string) => {
+      const row = summary.split("\n").find((line) => line.startsWith(`user ${entry.id}#0`));
+      assert.ok(row);
+      if (omission) {
+        assert(row.includes(`!${omission}`));
+        assert.match(summary, /unavailable in PMK/);
+        assert.doesNotMatch(summary, /violet-canary/);
+      } else {
+        assert.equal(row, `user ${entry.id}#0 ${JSON.stringify(input)}`);
+        assert.doesNotMatch(summary, /unavailable in PMK/);
+      }
+    };
+    // Pi owns native messages; exclusions apply only to the PMK copy.
+    assert(JSON.stringify(requests[before].messages).includes(input));
+    for (const r of requests.slice(before)) assert(JSON.stringify(r.messages).includes(`user ${entry.id}#0`));
+    assert.equal(summaries.length, 2);
+    summaries.forEach(check);
+    await prompt("record progress", readBatch("alpha", "beta"), "done");
+    await runtime.session.compact();
+    assert.ok(latest().fromHook && latest().id !== first);
+    check(latest().summary);
+    const file = runtime.session.sessionFile!;
+    await runtime.newSession();
+    await bind();
+    await runtime.switchSession(file);
+    await bind();
+    const prior = summaries.length;
+    await prompt(
+      "continue after resume",
+      fauxAssistantMessage([fauxToolCall("pmk_recall", { evidenceIds: [`${entry.id}#0`] })], {
+        stopReason: "toolUse",
+      }),
+      "ok",
+    );
+    assert.equal(summaries.length, prior + 2);
+    check(summaries.at(-1)!);
+    const messages = requests.at(-1)!.messages;
+    assert(JSON.stringify(messages).includes(`user ${entry.id}#0`));
+    const result = messages.findLast((m) => m.role === "toolResult")!.content[0];
+    assert.equal(result.type, "text");
+    const [source] = JSON.parse(result.text).items;
+    assert.equal(source.id, entry.id);
+    assert.equal(source.omission, omission);
+    if (!omission) assert.equal(source.text, input);
+    assert.doesNotMatch(JSON.stringify([prompts, source]), /violet-canary/);
+  });
+}
+
 test("the first user message after rebuilding an edited checkpoint reaches Pi without manual compaction", async (t) => {
   const { runtime, agentDir, bind, prompt, requests } = await fixture(t, [
     pmk,
@@ -131,4 +227,63 @@ test("PMK keeps edited and abandoned content out of current tool/automatic recal
   await bind();
   await prompt("cobalt", recall, "done");
   assert.doesNotMatch(JSON.stringify(requests.at(-1)), /edit-cobalt|cobalt-branch/);
+});
+test("Pi awaits unsafe inherited recovery before one dispatch; ordinary requests do not join", async (t) => {
+  let gate: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  const order: string[] = [];
+  let calls = 0;
+  const fx = await fixture(
+    t,
+    [
+      (pi) => {
+        pi.on("context_with_system", () => {
+          if (gate) setImmediate(() => gate?.resolve());
+        });
+      },
+      pmk,
+      (pi) => {
+        pi.on("turn_end", (e) => {
+          if (JSON.stringify(e.message).includes("remove-me"))
+            return {
+              entries: [
+                ...e.entries,
+                { type: "context_edit", targetId: e.messageEntryId, replacement: null },
+              ],
+            };
+        });
+        pi.on("agent_start", () => {
+          order.push("start");
+        });
+        pi.on("context_with_system", (_, ctx) => {
+          order.push(ctx.signal ? "context" : "no signal");
+        });
+      },
+    ],
+    {
+      beforeExtraction: async (prompt) => {
+        if (gate) {
+          if (prompt.includes("alpha sample")) calls++;
+          await gate.promise;
+        }
+      },
+    },
+  );
+  await fx.prompt("retain saffron", readBatch("alpha", "beta"), "decision: retain saffron");
+  await fx.runtime.session.compact();
+  await fx.prompt("mask failed response", "remove-me");
+  const file = fx.runtime.session.sessionFile!;
+  await fx.runtime.newSession();
+  await fx.bind();
+  rmSync(join(fx.agentDir, "pmk"), { recursive: true });
+  gate = Promise.withResolvers<void>();
+  await fx.runtime.switchSession(file);
+  await fx.bind();
+  const before = fx.requests.length;
+  order.length = 0;
+  await fx.prompt("queued request", "continued");
+  assert.deepEqual(order, ["start", "context"]);
+  assert.equal(fx.requests.length, before + 1);
+  assert.equal(calls, 1);
+  assert.match(JSON.stringify(fx.requests.at(-1)), /retain saffron/);
+  assert.doesNotMatch(JSON.stringify(fx.requests.at(-1)), /remove-me/);
 });

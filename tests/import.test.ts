@@ -1521,3 +1521,36 @@ test("cache bounds, integrity checks and policy replacement apply per project", 
   catalog.results(hash("two"));
   assert.equal(cache.get(hash("2")), undefined);
 });
+
+test("quoted assignments survive staged document failure, resume and unchanged reuse", async (t) => {
+  const { cwd, catalog, options } = await fixture(t);
+  const name = "report.txt";
+  const text = 'result: barley measurement; token="prefix UnseenPrivateValue"';
+  writeFileSync(join(cwd, name), text);
+  const prompts: string[] = [];
+  let fail = true;
+  options.paths = [name];
+  options.worker = {
+    ...fake,
+    async complete(...args) {
+      prompts.push(args[0]);
+      if (fail) throw Error("outage");
+      return fake.complete(...args);
+    },
+  };
+  await assert.rejects(bootstrap(options));
+  assert(!catalog.active);
+  fail = false;
+  assert((await bootstrap(options)).changed);
+  const count = prompts.length;
+  assert(count >= 2);
+  assert(!(await bootstrap(options)).changed);
+  assert.equal(prompts.length, count);
+  const reader = catalog.open(options.audience)!;
+  t.after(() => reader.close());
+  const [piece] = reader.search({ query: "barley", limit: 1 });
+  assert(piece.text.includes(text));
+  assert(prompts.every((p) => p.includes("UnseenPrivateValue")));
+  assert.doesNotMatch(JSON.stringify(catalog.progress ?? {}), /UnseenPrivateValue/);
+  assert.equal(readFileSync(join(cwd, name), "utf8"), text);
+});

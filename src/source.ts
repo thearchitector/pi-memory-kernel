@@ -1,7 +1,7 @@
 import { type ArtifactReceipt, receipts } from "./artifacts.js";
 import type { Config } from "./config.js";
 import { freshText } from "./nested.js";
-import { clean, cost, hash, idSchema } from "./text.js";
+import { cost, excluded, hash, idSchema, normalize } from "./text.js";
 
 export { clean, cost, hash, idSchema, short } from "./text.js";
 export type Origin = {
@@ -21,25 +21,40 @@ export type Source = {
   parentId: string | null;
   role: string;
   text: string;
+  // A literal marker in the text is not evidence of an omission.
+  omission?: "excluded" | "image" | "truncated";
   target?: string;
   checkpoint?: { key: string; kept: string; digest: string };
   time?: string;
 };
-function visible(content: any): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
+function visible(content: any, src: Source): string[] {
+  if (typeof content === "string") return [content];
+  if (!Array.isArray(content)) return [];
   return content
-    .map((b) =>
-      b.type === "text"
-        ? b.text
-        : b.type === "toolCall" && b.name !== "pmk_recall" && b.name !== "pmk_link"
-          ? JSON.stringify([b.name, b.arguments])
-          : b.type === "image"
-            ? "[image omitted]"
-            : "",
-    )
-    .filter(Boolean)
-    .join("\n");
+    .map((b) => {
+      if (b.type === "text") return b.text;
+      if (b.type === "toolCall" && b.name !== "pmk_recall" && b.name !== "pmk_link")
+        return JSON.stringify([b.name, b.arguments]);
+      if (b.type === "image") {
+        if (src.role === "user" || src.role === "edit") src.omission = "image";
+        return "[image omitted]";
+      }
+      return "";
+    })
+    .filter(Boolean);
+}
+
+function capture(src: Source, blocks: string[], c: Config, truncated = false) {
+  if (truncated) {
+    if (src.role === "user") src.omission = "truncated";
+    blocks.push("[truncated upstream]");
+  }
+  const text = blocks.join("\n");
+  // An explicit exclusion can cross a boundary between visible blocks.
+  if (excluded(text, c) || (c.exclude.length && blocks.length > 1 && excluded(blocks.join(""), c))) {
+    src.omission = "excluded";
+    src.text = "[excluded]";
+  } else src.text = normalize(text);
 }
 export function toSource(e: any, c: Config): Source {
   const src: Source = {
@@ -74,43 +89,43 @@ export function toSource(e: any, c: Config): Source {
     ) {
       if (!m.isError) {
         src.links = receipts(m.details?.pmkNested, c);
-        src.text = clean(freshText(m.content, m.details?.pmkNested?.fresh), c);
+        if (!m.truncated && !m.details?.fullOutputPath && !m.details?.truncation?.truncated) {
+          const fresh = freshText(m.content, m.details?.pmkNested?.fresh);
+          if (fresh.length) {
+            // Check explicit exclusions outside the retained spans without indexing the wrapper.
+            if (c.exclude.length) {
+              const parent = visible(m.content, src).join("\n");
+              if (excluded(parent, c) || excluded(parent.replace(/[\r\n]+/g, ""), c))
+                return { ...src, text: "[excluded]", omission: "excluded" };
+            }
+            capture(src, fresh, c);
+          }
+        }
       }
       return src;
     }
-    src.text = clean(
-      (m.role === "bashExecution" ? `${m.command}\n${m.output}` : visible(m.content)) +
-        (m.truncated || m.details?.truncation?.truncated ? "\n[truncated upstream]" : ""),
+    capture(
+      src,
+      m.role === "bashExecution" ? [m.command, m.output] : visible(m.content, src),
       c,
+      m.truncated || m.details?.truncation?.truncated,
     );
-    if (
-      m.role === "toolResult" &&
-      !m.isError &&
-      src.text &&
-      m.details?.pmkArtifacts &&
-      !/\[(?:excluded|redacted)\]/.test(src.text)
-    ) {
+    if (m.role === "toolResult" && !m.isError && src.text && m.details?.pmkArtifacts && !src.omission) {
       const first = split(src.text).next().value;
       if (first) src.links = receipts(m.details, c, { id: src.id, part: 0, digest: hash(first) }, m.toolName);
     }
   } else if (e.type === "custom_message" && !String(e.customType).startsWith("pmk")) {
     src.role = "custom";
-    src.text = clean(visible(e.content), c);
+    capture(src, visible(e.content, src), c);
   } else if (e.type === "context_edit") {
     src.target = idSchema.parse(e.targetId);
     src.role = "edit";
-    src.text = clean(visible(e.replacement?.content ?? e.replacement), c);
+    capture(src, visible(e.replacement?.content ?? e.replacement, src), c);
   } else if (e.type === "compaction") {
     src.role = "compaction";
     if (typeof e.details?.pmk === "string")
       src.checkpoint = { key: e.details.pmk, kept: e.firstKeptEntryId, digest: hash(e.summary) };
   }
-  if (
-    src.role === "user" &&
-    /\[(?:redacted|excluded|image omitted)\]/.test(src.text) &&
-    !src.text.startsWith("[excluded]")
-  )
-    src.text = `[redacted] ${src.text}`;
   return src;
 }
 export function* split(s: string, maxBytes = 1536) {

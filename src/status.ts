@@ -29,14 +29,14 @@ export function formatStatus(s: Status) {
     !s.semanticLag;
   const lines = [`PMK active${ready ? " · caught up" : ""} · ${s.model} · session ${s.session}`];
   if (s.importing) lines.push("Import in progress — wait or cancel before continuing.");
-  else if (s.recovering) lines.push("Restoring checkpoint — wait before continuing.");
+  else if (s.recovering) lines.push("Restoring checkpoint — incomplete inherited coverage.");
   if (health.state !== "closed") {
     const delay = (health.retryAt ?? 0) - Date.now();
     const next =
       health.state === "half-open"
         ? "probing now"
         : health.state === "backoff"
-          ? `retry in ${duration(delay)}`
+          ? `retry eligible in ${duration(delay)}`
           : delay > 0
             ? `probe on activity after ${duration(delay)}`
             : "probe on next activity";
@@ -57,6 +57,7 @@ export function formatStatus(s: Status) {
   lines.push(
     `Extraction: ${number(s.semanticCoverage)}/${count(s.semanticCoverage + s.semanticLag, "piece")} · ${number(s.semanticLag)} pending${s.failures ? ` · ${count(s.failures, "failed job")}` : ""}`,
   );
+  if (s.semanticLag) lines.push(`  Indexed · ${s.extractionState} · searchable via pmk_recall`);
   if (s.projectGeneration)
     lines.push(
       `Project: active${p?.phase === "active" && p.processed !== undefined ? ` · ${number(p.processed)} processed on last import` : ""}`,

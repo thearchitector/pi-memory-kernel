@@ -117,12 +117,14 @@ export function pack(
   related: RecordVersion[],
   anchors: Piece[],
   context?: { library: MemoryStore; select: (events: Piece[]) => { pieces: Piece[]; query: string[] } },
+  additional?: (events: Piece[]) => RecordVersion[],
 ): Batch {
   const parts: Piece[] = [],
     candidates: RecordVersion[] = [];
+  type Event = [string, number, string, string, { omission: string }?];
   const data = {
     outputMaxBytes,
-    events: [] as [string, number, string, string][],
+    events: [] as Event[],
     candidates: [] as unknown[],
     anchors: [] as string[],
     project: context ? ([] as string[]) : undefined,
@@ -138,23 +140,24 @@ export function pack(
   const add = () => {
     const p = source[parts.length];
     if (!p) return false;
-    const row: [string, number, string, string] = [p.id, p.part, p.role, p.text];
+    const row: Event = [p.id, p.part, p.role, p.text];
+    if (p.omission) row.push({ omission: p.omission });
     if (!room(row)) return false;
     data.events.push(row);
     parts.push(p);
     return true;
   };
   if (!add()) {
-    if (context) return pack(input, outputMaxBytes, source, related, anchors);
+    if (context) return pack(input, outputMaxBytes, source, related, anchors, undefined, additional);
     throw new WorkerFailure("input");
   }
   for (const a of anchors) {
     if (a.pos > parts[0].pos) continue;
-    const value = short(a.text, 160);
+    const value = short(a.omission ? `!${a.omission} ${a.text}` : a.text, 160);
     if (remaining < input * 0.5 || !room(value)) break;
     data.anchors.push(value);
   }
-  for (const r of related) {
+  const candidate = (r: RecordVersion) => {
     const x = {
       id: r.id,
       rev: r.rev,
@@ -165,10 +168,12 @@ export function pack(
       topics: r.topics,
       projectSupport: review(r, context?.library),
     };
-    if (remaining < input * 0.45 || !room(x)) break;
+    if (!room(x)) return false;
     data.candidates.push(x);
     candidates.push(r);
-  }
+    return true;
+  };
+  for (const r of related) if (remaining < input * 0.45 || !candidate(r)) break;
   const reserve = context ? Math.min(2600, Math.floor(remaining / 2)) : 0;
   remaining -= reserve;
   while (add()) {}
@@ -177,12 +182,19 @@ export function pack(
   if (context && data.project) {
     const selected = context.select(parts);
     for (const p of selected.pieces) {
-      const value = `${p.role} • ${excerpt(p.text, selected.query, 360)}`;
+      const value = `${p.role}${p.omission ? ` !${p.omission}` : ""} • ${excerpt(p.text, selected.query, 360)}`;
       if (!room(value)) break;
       data.project.push(value);
       pieces.push(p);
     }
   }
+  // Never shorten the prefix, replace an admitted candidate or spend
+  // the project reserve to include an optional later match.
+  if (additional && parts.length > 1 && candidates.length < 16 && remaining > 0)
+    for (const r of additional(parts)) {
+      if (candidates.length === 16) break;
+      candidate(r);
+    }
   return { parts, candidates, prompt: render(), project: context && { library: context.library, pieces } };
 }
 const unique = <T>(xs: T[]) => Array.from(new Set(xs));

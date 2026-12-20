@@ -1028,3 +1028,135 @@ test("inaccessible database fails open for ordinary Pi, without exposure of cont
   assert.equal(await events.session_before_compact({}, ctx), undefined);
   assert.equal(events.context_with_system({}, ctx), undefined);
 });
+test("idle handoff is indexed below trigger, not a running or failed job, also after restart", async (t) => {
+  const { ctx, add } = harness(t);
+  const c = config(),
+    access = (await resolveAccess(ctx, c, new AbortController().signal))!;
+  add("a", "amber handoff: compare under shade");
+  for (let i = 0; i < 2; i++) {
+    const r = new Runtime(ctx, c, access);
+    t.after(() => r.close());
+    r.maintain(ctx);
+    await flush();
+    const report = formatStatus(r.status(ctx));
+    assert.match(report, /below trigger.*searchable/);
+    assert.equal(r.kernel.inspect({ query: "amber" }).items[0].id, "a");
+    assert.equal(r.kernel.metrics.calls, 0);
+    if (i) {
+      await r.kernel.drain();
+      assert.equal(r.kernel.inspect({ query: "amber" }).items[0].id, "a");
+      assert.equal(r.kernel.metrics.calls, 1);
+    }
+    await r.close();
+  }
+});
+for (const mode of [
+  "early",
+  "deadline",
+  "late",
+  "cancel",
+  "navigate",
+  "outage",
+  "shutdown",
+  "pressure",
+  "safe",
+])
+  test(`inherited crossing receipt: ${mode}`, async (t) => {
+    const { ctx, add, entries, pi, compact, aborted } = harness(t);
+    const c = config(),
+      access = (await resolveAccess(ctx, c, new AbortController().signal))!;
+    add("a", "retain green", "user");
+    add("b", "task: compare");
+    const prior = new Runtime(ctx, c, access);
+    const cp = (await prior.compact(compact(), ctx, pi))!.compaction!;
+    await prior.close();
+    // A fresh branch index inherits the marker, not a local checkpoint receipt.
+    rmSync(prior.file);
+    entries.push({ type: "compaction", id: "c", parentId: "b", ...cp });
+    add("d", "noise");
+    if (mode !== "safe")
+      entries.push({ type: "context_edit", id: "e", parentId: "d", targetId: "d", replacement: null });
+    add("f", "shared tail");
+    add("g", "sibling");
+    const original = new Runtime(ctx, c, access);
+    await original.kernel.drain();
+    assert.equal(original.db.stats().jobs, 1);
+    await original.close();
+    entries.pop();
+    const r = new Runtime(ctx, c, access);
+    t.after(() => r.close());
+    assert(r.status(ctx).recovering);
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 500 });
+    const gate = Promise.withResolvers<void>(),
+      cancel = new AbortController();
+    ctx.signal = cancel.signal;
+    const stream = ctx.modelRegistry.streamSimple;
+    ctx.modelRegistry.streamSimple = (...args: any[]) => ({
+      result: async () => {
+        await gate.promise;
+        return stream(...args).result();
+      },
+    });
+    r.maintain(ctx);
+    assert.match(formatStatus(r.status(ctx)), /running/);
+    add("new", "continue", "user");
+    const pending = r.request({ messages: [{ role: "compactionSummary", summary: cp.summary }] } as any, ctx);
+    if (mode === "safe") {
+      assert.equal(pending, undefined);
+      assert.equal(aborted(), 0);
+      return;
+    }
+    assert(pending instanceof Promise);
+    t.mock.timers.tick(mode === "deadline" ? 15000 : mode === "late" ? 15001 : 14999);
+    if (mode === "cancel") cancel.abort();
+    if (mode === "navigate") entries.pop();
+    if (mode === "shutdown") await r.close();
+    if (mode === "pressure") ctx.model.contextWindow = 1024;
+    if (mode === "outage") gate.reject(Error("offline"));
+    else if (!["deadline", "late", "cancel"].includes(mode)) gate.resolve();
+    const result = await pending;
+    if (mode === "early") {
+      assert.match(JSON.stringify(result), /retain green/);
+      assert.equal(aborted(), 0);
+      assert.equal(r.status(ctx).contextIssue, null);
+    } else assert.equal(aborted(), 1);
+    gate.resolve();
+    await flush();
+    if (mode !== "shutdown") {
+      assert.equal(r.db.checkpoint(), undefined);
+      assert.equal(r.db.evidence("g"), undefined);
+      assert.equal(r.status(ctx).recovering, mode === "outage");
+      assert.equal(
+        r.status(ctx).contextIssue === "checkpoint recovery pending; allow catch-up",
+        mode === "outage",
+      );
+    }
+  });
+test("an inherited summary without a matching privacy policy cannot pass through during recovery", async (t) => {
+  const { ctx, pi, add, entries, compact, aborted } = harness(t);
+  const c = config(),
+    access = (await resolveAccess(ctx, c, new AbortController().signal))!;
+  add("a", "protect signal", "user");
+  add("b", "task: inspect");
+  const prior = new Runtime(ctx, c, access);
+  const cp = (await prior.compact(compact(), ctx, pi))!.compaction!;
+  await prior.close();
+  rmSync(prior.file);
+  entries.push({
+    type: "compaction",
+    id: "c",
+    parentId: "b",
+    ...cp,
+    details: { pmk: (cp.details as any).pmk },
+  });
+  const r = new Runtime(ctx, c, access);
+  t.after(() => r.close());
+  const request = () =>
+    r.context({ messages: [{ role: "compactionSummary", summary: cp.summary }] } as any, ctx);
+  assert(r.status(ctx).recovering);
+  request();
+  assert.equal(aborted(), 1);
+  await r.kernel.drain();
+  assert.match(JSON.stringify(request()), /protect signal/);
+  assert.equal(aborted(), 1);
+});

@@ -229,6 +229,6 @@ test("source adapter omits hidden and recursive inputs, marks exclusions and tru
   assert.equal(parse({ role: "user", content: "private" }), "[excluded]");
   assert.match(
     parse({ role: "toolResult", truncated: true, content: "token=abcd" }),
-    /^\[redacted\].+truncated/s,
+    /^token=abcd\n\[truncated upstream\]$/,
   );
 });

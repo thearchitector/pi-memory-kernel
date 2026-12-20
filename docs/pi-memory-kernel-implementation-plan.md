@@ -1,7 +1,7 @@
 # Pi Memory Kernel
 ## Implementation specification and agent handoff
 
-**Status:** V1 execution contract, amended: automatic zero-configuration semantic memory, scoped project import and evolving interpretations. Measurements and remaining gaps are tracked in `evaluation.md`.
+**Status:** V1 execution contract, amended: automatic zero-configuration semantic memory, scoped project import, evolving interpretations and agent enablement. Measurements and remaining gaps are tracked in `evaluation.md`. The [agent enablement plan](agent-enablement-plan.md) specifies the program and its validation. The [execution log](enablement-execution.md) distinguishes implemented behavior from untested hypotheses.
 **Audience:** Autonomous implementing agent (Astra 6.3 High).  
 **Working name:** `pi-memory-kernel` (`pmk`).  
 **Target:** A production-quality, installable TypeScript extension for the Pi coding agent, with a domain-independent memory core, deterministic tests, offline replay, and live integration validation where credentials are available.
@@ -107,8 +107,15 @@ The memory kernel is not required to establish a complete representation of know
 2. Allow retrieval to discover relationships that were not recognized during ingestion. A temporary association is a lead, not evidence of a relationship.
 3. Allow interpretations to evolve without rewriting their underlying evidence. Retain local citations and separately validate any project support against the reader’s authorized snapshot.
 4. Reconstruct working memory according to the present objective. Changing focus or attaching another generation may change the projection without changing the historical record.
+5. Make the capabilities and contents of memory discoverable through use, enabling agents to develop their own effective strategies for inquiry, reasoning and learning without prescribing those strategies.
 
 Batch boundaries have no semantic meaning. Explicit document imports may pack multiple independent sources into a model-aware request. Require a result for each input, copy selected passages from that source only, preserve independently transferable receipts, and keep recovery and atomic activation. Historical sessions remain isolated. Imported support can require review but cannot alone rewrite a session decision. See the [reasoning cycle](architecture.md#how-understanding-evolves) and [document protocol](import-maintenance.md#document-extraction).
+
+### 3.2 Amendment: enable inquiry without directing it
+
+PMK is a memory substrate, not an agent coordinator, task orchestrator, research methodology, behavioral policy or substitute for reasoning. It makes accumulated experience dependable, intelligible and accessible. Its worker may propose evidence-backed interpretations, relationships and changes in the status of recorded work. Neither the worker nor the projector chooses the agent’s objective, assigns work, mandates a search strategy or decides which conclusion the agent must accept. User authority, safety restrictions and provenance requirements are not optional suggestions.
+
+A capability and the cue that reveals it are separate design decisions. Start with a useful, bounded route to visible evidence. Make that route recognizable where it matters, using the ordinary two tools and working memory. Prefer a factual indication of what is available to a standing instruction to fetch it. An agent that solves the problem from correctly projected evidence without calling either tool is a successful user of memory. No rewards for tool traffic, no automatic task closure from silence or age, no inferred preferences from usage counts.
 
 ## 4. Proposed architecture
 
@@ -226,7 +233,7 @@ Use a private local data directory under the Pi agent directory, namespaced by e
 
 Keep physical storage simple: index existing Pi JSONL source entries, retain SQLite metadata and selected searchable excerpts, and use ordinary local content-addressed snapshots only where needed for evidence recovery. Do not add compression codecs, archive segment formats, age-based storage relocation, or automatic evidence deletion in v1. Refer to visible events or confirmed import snapshots where appropriate; PMK is not a general backup system.
 
-The archive is append-only for normal ingestion; corrections create revisions or tombstones. Document local data removal with Pi stopped; never delete original Pi history. No interactive export or deletion controls. Archive data is sensitive; no analytics or independent archive uploads. The selected LLM worker automatically receives only the minimum bounded evidence necessary, using Pi's configured authentication mechanisms. Never log credentials, full prompts or tool contents by default. Explain that even local indexes may contain secrets from project tools; support configurable exclusions and best-effort secret redaction, with an explicit marker for redacted content. Treat arbitrary content as untrusted data, not instructions.
+The archive is append-only for normal ingestion; corrections create revisions or tombstones. Document local data removal with Pi stopped; never delete original Pi history. No interactive export or deletion controls. Archive data is sensitive; no analytics or independent archive uploads. The selected LLM worker automatically receives only the minimum bounded evidence necessary, using Pi's configured authentication mechanisms. Never echo credentials, full prompts or tool contents into diagnostics. The archive and configured model providers must be trusted with visible evidence. Apply explicit exclusions; do not infer secrets from text. Mark actual omissions separately from literal text and preserve the affected user reference. Treat arbitrary content as untrusted data, not instructions.
 
 ### 5.3 Branching and recovery
 
@@ -416,6 +423,10 @@ Choose an appropriate supported test runner (e.g. Vitest or Node's test runner).
 
 ## 11. Observability and evaluation design
 
+### 11.0 Attribution before optimization
+
+Evaluate **mechanical integrity** (was the right state preserved and permitted?), **available utility** (could useful evidence be reached under the actual budget?) and **realized utility** (did the task benefit?). Test **discoverability** between the latter two: could the agent find the route without coaching? Separate evidence displayed from evidence acted upon. A failed outcome alone does not identify a PMK defect; a successful lookup alone does not identify a reasoning benefit. Give equal credit to valid alternative paths, including not consulting memory. Apply the [validation protocol](agent-enablement-plan.md#how-to-tell-what-improved) in addition to §14; no new live evaluations are authorized by this document.
+
 ### 11.1 Metrics
 
 Emit structured local metrics (without raw content by default) on ingestion, extraction, compaction, retrieval and failure. Include session/branch generation, source coverage/lag, main and worker token input/output/cache usage when reported, worker calls/retries/latency, budget and utilization by layer, record/well counts, archive size, compaction size, post-compaction prompt tokens, recall IDs and selection reasons, stale hits, fallback counts and durations. Track estimated versus actual provider tokens separately; never count cached tokens as zero context. If provider usage conventions differ, normalize only when verified and expose raw accounting. Expose total cost when provider reports it; otherwise mark unknown.
@@ -566,7 +577,7 @@ A single run cannot establish statistical generalizability. If quality targets a
 | Worker lag under rapid tool loops | Durable queue, bounded chunks/concurrency, backpressure, compaction catch-up and native fallback. |
 | Provider context overflow or cache churn | Conservative headroom, stable ordering and leases, observed token calibration, remove optional recall first. |
 | Pi API drift or conflicting extensions | Versioned public API adapter, integration tests and exclusive ownership policy. |
-| Sensitive archive contents | Local private storage, exclusions, redaction markers, no telemetry, opt-in provider replay and documented local removal. |
+| Sensitive archive contents | Local private storage, explicit exclusions, no credential detection, no telemetry, opt-in provider replay and documented local removal. |
 | Storage scope creep | One SQLite implementation behind a narrow domain contract; defer filesystem adapters, compression, temporal maintenance and distributed persistence until demonstrated need. |
 | Patent/IP uncertainty | Independently designed harness-level architecture; use established prior art, no proprietary SGF internals or branding; legal review before commercial deployment if warranted. |
 

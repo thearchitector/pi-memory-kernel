@@ -1,6 +1,6 @@
 # PMK 0.1.0 evaluation
 
-**Experimental.** The offline gates demonstrate mechanical limits, provenance and recoverability on these cases. They do not establish that a live agent makes better decisions. In particular, unconstrained exact retrieval on the private workload missed its 90% adoption target.
+**Experimental.** The offline gates demonstrate mechanical limits, provenance and recoverability on these cases. They do not establish that a live agent makes better decisions. Early private replay missed its 90% target; later in-sample retrieval is not independent validation. See [the latest offline checks](#agent-enablement-offline).
 
 ## Executed gates
 
@@ -91,8 +91,78 @@ Zero blocked samples, budget violations, failed jobs or final lag. Peak process 
 
 The repository reports `docs/field-evaluation.md` and `docs/field-remediation.md` distinguish the original failure from follow-up offline checks. The historical search now promotes both ends of the latest matching episode alongside the lexical winner. On the same private workload this retrieved **46/46** unique targets on page one, with **43/46** for the independently ordered time-scoped search including follow-up. This is particularly favorable to the annotation rule, which samples the first eligible tool result in an interval. This is an in-sample diagnostic, **not** acceptance of the general 90% recall target.
 
+### Continuation and attribution
+
+The repository report `docs/field-evaluation-continuation.md` covers 24 new early checkpoints, 95.335% cache reads on post-checkpoint input and 362/362 finalized associations persisted. Yet 18,797 of 19,434 explicit recall calls were pages of open work; 35/269 new artifact identifiers were historical-only at pause. The run required a launch retry and later received additional user guidance. This is operational evidence, not a matched efficacy trial. Its replay estimates and numeric-support diagnostics are not scores for agent reasoning.
+
+The repository plan `docs/agent-enablement-plan.md` separates preservation, accessible evidence, uncoached discovery and task outcomes. The internal offline checks below do not replace a blind transfer study.
+
+### Protected user sources and explicit exclusions (R5)
+
+R3 could abort every request after a checkpoint on ordinary `task-scheduling` or literal `[redacted]`. It interpreted marker text as proof of a missing protected requirement. R5 removes automatic credential detection, records actual omissions independently, and retains incomplete references with an explicit warning. **Visible credentials can be stored and sent to the worker or main provider.** Explicit `exclude` is not a general privacy filter.
+
+Real Pi 1.10.0, disposable sessions and faux providers: all six cases dispatched on both initial input and continuation, then passed another PMK compaction, restart and exact lookup. The two reported failures now retain the exact words. A configured exclusion retained only the flagged reference and exclusion marker. The packed install also exercised the compound and literal after a checkpoint. Typecheck, lint, build, 170/170 tests, public sample replay, smoke and both stress runs passed. 100k events: 100 checkpoints, 18,327 peak, refresh/reuse p95 11.16/0.018 ms, zero lag. All seven injected failures recovered. Scripted evaluation, opportunity, transfer and retention outputs matched R3. Private replay results below predate the policy change; they are **not** R5 measurements.
+
+### Agent enablement (offline)
+
+The following measurements describe the superseded R3 build and its predecessors.
+
+**Mechanically verified on the following cases; behavioral effect unknown.** Same Node/Pi/hardware as above. Disjoint temporary build, package and Pi home; no live model, reindex of user storage or changes to the installed extension. Starting point `2881973` with pending documentation edits. The repository execution log `docs/enablement-execution.md` records the intermediate experiments.
+
+| Check | Before | After |
+|---|---:|---:|
+| Offline tests (no skips) | 133/133 | 163/163 |
+| Packed production installation + Pi, faux provider | 1/1 | 1/1, including historical correction |
+| Public fake replay peak, two projections, 1/1 exact | 849 | 809 |
+| Unchanged 24-checkpoint D / E rubric | 140 / 168 of 168 | 140 / 168 of 168 |
+| 100k events, managed mean / max | 16,675 / 18,276 | 16,636 / 18,327 |
+| Refresh / reuse p95 ms, 100 refreshes + 500 hits | 10.48 / 0.015 | 9.60 / 0.018 |
+| 5k faults recovered / final lag | 7 / 0 | 7 / 0 |
+
+Typecheck, Biome, build, sample analysis and replay, tests, scripted evaluation, `pnpm opportunities`, both stress runs and packed smoke passed. The new 100k run took 8.48 s; 193,176 KiB peak RSS, 57,733,120 database bytes, 4,222 records, 800 jobs, 13,148/960 peak worker input/output bytes and 22,208 peak cache bytes. All 100 checkpoints fit, no final lag. Timings are single local runs, not evidence of a speedup.
+
+**Available evidence.** `bench/opportunities.ts` (opportunity-v1) has 36 synthetic scenario clusters across conditional rejection, changing interpretation, unfinished work, links, imported knowledge and noise. Each has two answerable variants and one insufficient-information control. Scoring needs both observations, not a matching number, a summary or a link label. The first three scenarios per family are development and the other three are an internal transfer split. Same author and generator, baseline visible during development, **not independently held out**. With the default 20,000 units and fake worker:
+
+| Complete pair, 72 answerable arms | Before | After |
+|---|---:|---:|
+| On decision request | 35 | 68 |
+| Development / internal transfer (36 each) | 15 / 20 | 34 / 34 |
+| In five through decision / immediately after action | 35 / 35 | 68 / 68 |
+| Project family alone on decision (12 arms) | 4 | 10 |
+| Explicit goal top five / one returned-cue follow-up allowed | 46 / 70 | 46 / 70 |
+| ID ceiling / output-only diagnostic / exact-goal diagnostic | 72 / 0 / 66 | 72 / 0 / 70 |
+| Decision managed units, summed | 56,822 | 64,391 |
+
+Goal wording survives a short continuation more often. One conditional case has a negation that inhibits a bridge and one project goal gives insufficient cues; both variants of each still miss. Identical pre/post totals do not show anticipation of unpredictable actions. The planted facts, including the correction, precede the five-request window. We did not independently test long-term spontaneous transfer, a repeat encounter or a native-suffix-only answer in this score. The latest-output and exact-goal diagnostics supply explicit focus instead of the automatic lease; the latter leaks the target in the ambiguous case and is **not** an unaided score. The 108 scripted searches plus 82 follow-ups cost 108,249 serialized bytes on answerable arms alone. Across all arms, lines with planted unrelated qualifiers used 23,552 → 23,607 bytes, and 8 → 18 association lines pointed at intended pieces with no other bridge IDs. This is not an estimate of general precision. All 12 two-receipt link cases resolved; substituted descriptions, swapped IDs, roles and digests failed the pair grader. None of the 36 missing-source controls met the pair criterion by construction. No human or agent abstention was graded.
+
+Matched on prefix, cluster and arm: 33 gains, zero losses. Descriptive 95% paired bootstrap intervals (20,000 draws of 36 whole clusters with replacement) were +29.2 to +62.5 percentage points on complete pairs and −6.1 to +9.5 bytes per cluster on planted distractor lines. These do not account for tuning on visible cases. Adding source roles to raw project quotes increased the latter total by 143 bytes over the preceding build without changing complete-pair scores. Keep attribution rather than optimize this proxy.
+
+**Interface and cost.** A 463-item inventory with short records took 24 pages, 78,815 → 79,823 bytes. An unchanged view check now takes 180 bytes and no record fetches, including at 10,000 items. A count misses an equal-size swap; a matched view is not evidence that a caller read every page. A changed continuation reports restart. The delayed edited-resume test went from zero successful main dispatches to one. Pi's serialized content and Code Mode tests verify historical routes, not whether a model will find or use them.
+
+**Independent-author synthetic screens.** Two contributors working separately in this session supplied new scenarios, not a blind external evaluation. The same scorer (`bench/transfer.ts`) ran on the starting sources, R2 and final sources twice. Repeats were byte-identical per build and fixture, including pre-decision prefix hashes across builds. Each scenario has a change, a reversal and a missing source. After a short continuation and five unrelated requests, require both decisive fragments beside their own IDs in automatic recall. The table counts answerable arms, except distractor exposure which includes missing arms. No native suffix credit. No model decision scored.
+
+| Metric, original → final | Screen 1 (18 clusters) | Screen 2 (24 clusters) |
+|---|---:|---:|
+| Decision pairs, 20k drained | 2 → 3 / 36 | 0 → 8 / 48 |
+| Gains / losses | 1 / 0 | 8 / 0 |
+| 95% paired cluster interval, net pairs | 0 to +3 | +2 to +16 |
+| Decoy arms (interval on change) | 3 → 3 / 54 (0 to 0) | 0 → 1 / 72 (0 to +3) |
+| Decision pairs, 20k without drain | 0 → 1 | 0 → 8 |
+| Pairs after revealing output, drained | 13 → 14 | 24 → 30 |
+| Explicit goal top five, both builds | 32 / 36 | 48 / 48 |
+| Decision units, drained | 15,666 → 17,960 | 21,342 → 28,808 |
+| Explicit result bytes, drained, both builds | 33,319 | 49,568 |
+
+The last-five, role-required and 2,600-budget drained decision totals equal the first row. Small cases did not actually exhaust the smaller budget. Baseline lacked some project role labels but recovered no complete project pair. Extra cursor pages did not improve explicit recall. Exact ID and applicable label controls reached all answerable pairs. Zero complete pairs on missing arms is a scorer check, not evidence of abstention. Screen 1 gained one link pair, missing the +4 minimum. Screen 2 gained four project and four noise pairs, passing the +6 screen but only four clusters changed. No improvements on rejection, temporal or unfinished cases. A relaxed single-word variant gained 11 pairs vs baseline on screen 2 but exposed two decoys and failed a district-confusion control. Reject it. Retain the conservative probe as a limited improvement, not a reliable substitute for search. Replacing the earlier user objective with “Continue.” while retaining the identical last five actions removed the gains (2/36 and 0/48 on both builds). This controls recent input, not the entire Pi transcript. Use new cases for any further tuning.
+
+**Layer checks.** In `bench/retention.ts`, forcing extraction after each small handoff cost 32 calls instead of zero, with the same 32/32 raw hits. Of eight explicit outcomes among 24 synthetic trials, the older obligation was offered, proposed for resolution and admitted in 2 → 8 cases at each step. A recent-three filter alone would offer none. The proposer was scripted to abstain on all 16 controls, not independently tested judgment. No recent-three losses; serialized candidate bytes 12,623 → 17,288. Related decisions appeared in just 5/24 on both. Raw evidence survived all 60 signal trials; 48 scripted records including assistant claims, 12 archive-only, no repairs. The complete qualified observation rendered 4 → 12 of 12 times against a conflicting unit; 12/12 both builds in each other group. These are focused excerpts, not automatic discovery or truth judgments.
+
+**Private fake replay, aggregate results.** The three correlated workloads scored 46/46 unscoped and 43/46 time-scoped with follow-up on both builds. The separate continuation scored 25/25 and 19 → 21/25, but only 23 targets matched by checkpoint and digest: one matched gain and no losses. Normalization changed which early receipts qualified. Across 53 and 26 projections respectively, zero blocked samples, violations or final lag. Peaks 19,814 and 19,346. Scripted calls 3,308 → 3,308 and 1,261 → 1,245; prompt bytes 50,202,870 → 50,853,997 and 19,162,137 → 19,111,133; response bytes 794,751 → 794,751 and 141,471 → 140,627. Mean refresh on the largest original workload about 96 → 120 ms, continuation 53 → 74 ms. In the continuation, 1,727 selected messages had nested metadata. Nonempty normalized bodies fell from 1,085 to 930. This is a cost of conservative admission, not an efficiency win or an estimate of how many secrets appeared.
+
+**Delay sensitivity.** `bench/lag.ts` uses one virtual worker, nondecreasing recorded time, finalized assistant/tool boundaries and checkpoint or leaf barriers. Each barrier measures outstanding work then forces full coverage, even beyond 15 seconds. The number of barriers with lag at 0/6/12 seconds per request was 39/48/48 of 53 and 23/23/25 of 26 separately. Catch-up exceeded 15 seconds at 0/0/24 and 0/0/0 respectively. Even instantaneous extraction can leave below-trigger work. At 12 seconds four and five in-flight leases respectively were fenced by edits. These are reconstructions with fixed actions, not observed user delays, actual dispatch schedules or forecasts of recovery success.
+
 ## Not run and next validation
 
-The gates above used no live provider. A separate authorized synthetic pilot with GPT-6.3 Astra was stopped early; the only completed pair scored 10/10 with native Pi and 10/10 with PMK. This is insufficient for a comparative conclusion. No private history was transmitted. The dedicated metered evaluation, matched observational-memory trials, real cache billing, provider-token calibration, cost ratio, human blind review and multi-day deployment remain unverified. Historical input counts are not matched PMK provider costs. Exact artifact identity is not general semantic search. There is no basis here to claim lower total spend, the ≤15% worker-overhead target, better main-task success or superiority over observational memory.
+The offline gates used no live provider; the user-run field deployments are separate. A separate authorized synthetic pilot with GPT-6.3 Astra was stopped early; the only completed pair scored 10/10 with native Pi and 10/10 with PMK. This is insufficient for a comparative conclusion. That earlier pilot did not use private history. The dedicated metered evaluation, matched observational-memory trials, real cache billing, provider-token calibration, cost ratio, human blind review and multi-day deployment remain unverified. Historical input counts are not matched PMK provider costs. Exact artifact identity is not general semantic search. There is no basis here to claim lower total spend, the ≤15% worker-overhead target, better main-task success or superiority over observational memory.
 
-For the next run, provision an isolated `PI_CODING_AGENT_DIR`, credentials and a hard provider-side budget. Use only reviewed nonprivate data. First run [metered synthetic extraction](development.md), then launch `pi -e /absolute/package/path` with the selected session model. Confirm project scope and costs on a disposable project. Run (1) weak/strong transfer with a negative control and (2) a cross-worker queue fix with a concurrency regression test in separate fresh directories. Force `/compact`, branch and resume each. Repeat identical seeds, prompts, suffix, model versions, output reserve, step/time and cost ceilings under native Pi alone, documented and capped observational memory alone, and development harness D/E (internal recall ablation vs default; match the total ceiling). Score held-out acceptance tests, duplicate experiments, stale claims, evidence, latency and reported input including cache reads/writes, output and worker costs. Require blinded review of disputed decisions before adoption.
+Only a separately authorized comparative provider study may use live inference. Isolate the agent directory, use reviewed nonprivate data and set explicit provider, model and spending limits. [Metered synthetic extraction](development.md) tests the worker, not the main agent's discovery of memory. A controlled integration exercise may force compaction, branching and resume in disposable projects. A field evaluation must instead run unattended, with automatic compaction and no corrective prompts. Report the two separately. Match task, model versions, suffix, reserves, time, step and cost ceilings as closely as possible; mark unavailable comparisons as not run. Score held-out outcomes, unnecessary work, stale claims, evidence quality, latency and reported usage including cache and worker costs. Require blinded review of disputed decisions before adoption.

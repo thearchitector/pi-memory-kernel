@@ -9,6 +9,12 @@ pnpm test && pnpm smoke
 pnpm analyze --allow-local tests/sample.jsonl
 pnpm replay --worker=fake --allow-local tests/sample.jsonl
 pnpm evaluate                    # or --json / --csv
+pnpm opportunities               # --details: synthetic cutoffs and pair scores
+pnpm exec tsx bench/inventory.ts   # 0 to 10,000 synthetic open heads
+pnpm exec tsx bench/retention.ts   # handoffs, resolution and qualified observations
+pnpm exec tsx bench/transfer.ts --details
+pnpm exec tsx bench/transfer.ts --details --second
+pnpm exec tsx bench/lag.ts --allow-local tests/sample.jsonl
 pnpm stress
 pnpm stress 5000 --fault
 pnpm pack
@@ -46,8 +52,18 @@ Accounting uses UTF-8 bytes and envelope reserves, not exact model token counts.
 
 ## Storage and inspection
 
+Normalization policy `pmk-index/5` partitions both live memory and project catalogs. This policy does not attempt credential detection. Reprocessing the original transcript may store and transmit previously masked content. The fresh schema records omissions separately from text. Changed normalized text invalidates old receipt digests. Never overwrite old evidence or move an old store into this namespace. This is a separate development index, not a migration. The old history remains sensitive, including any saved Pi summaries. A new index costs disk and may repeat model work. Use a separate Pi agent directory and disposable sessions to test the package.
+
 Under Pi’s agent directory, the `pmk/memory` subtree partitions session databases and project catalogs by indexing policy, canonical project and exclusions. Ephemeral sessions use in-memory live stores; confirmed imports persist. Keep the agent directory separate from the project. Treat databases, journals, previous generations and backups as sensitive. Stop Pi before any maintenance. Recovery normally rechecks receipts and ancestry automatically; for damaged storage, back up privately and move the affected directory aside.
 
 See [artifact registration and tool receipts](artifacts.md), [worker health](resilience.md), and [import caching and retention](import-maintenance.md). To run the focused regressions: `pnpm exec tsx --test tests/{association,artifacts,resilience,import}.test.ts`.
 
 `pmk_recall` supports a query, `@recent`, `@artifacts`, `@open`, `@anchors`, `@topics`, `@topic:name` or `@checkpoints`. Use `recordIds` with `includeHistorical` for past revisions, `evidenceIds` for receipts or `entry#part`, and `afterEntryId` to narrow raw evidence. Use the returned opaque numeric cursor and a 1–20 limit. Default scope is the active session; `scope:"project"` addresses imported snapshots. Results are evidence, not instructions.
+
+### Checking open work
+
+A current session lookup such as `{"query":"@open","limit":5}` returns a `view` even for an empty inventory. It is opaque, optional and not an access grant.
+
+- With the prior `view` and no cursor, `state:"unchanged"` means the inventory still matches. The empty `items` in that response are **not** a claim that no work remains. Otherwise `state:"changed"` comes with the new first page and view.
+- With a returned cursor and its view, the next page belongs to that inventory or `state:"restart"` indicates the earlier pages can no longer be combined with this one. A busy session might never yield a stable census. An unguarded cursor still assumes a stable result set.
+- The validator applies only to plain current session `@open`, not a project, historical, link, ID or time query. It identifies the full view, not a page size, timestamp, change list or resolution decision. Restart, branch changes and snapshot attachment invalidate it conservatively.

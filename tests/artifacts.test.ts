@@ -107,7 +107,14 @@ test("a link to one revision never becomes support for its replacement or siblin
   const next = new Kernel(db, c, worker);
   await next.drain();
   assert.equal(next.inspect({ artifact }).items.length, 0);
-  const [prior] = next.inspect({ artifact, includeHistorical: true }).items;
+  const hint = next.inspect({ artifact });
+  assert.deepEqual(hint.historicalAssociation, { includeHistorical: true });
+  assert.equal(next.inspect({ artifact, cursor: 1 }).historicalAssociation, undefined);
+  assert.equal(next.inspect({ artifact, evidenceIds: ["c"] }).historicalAssociation, undefined);
+  const [prior] = next.inspect({ artifact, ...hint.historicalAssociation }).items;
+  assert.equal(prior.artifacts?.[0].sourceRole, "toolResult");
+  const revisions = next.inspect({ recordIds: [old.id], includeHistorical: true, limit: 1, cursor: 1 });
+  assert.match(revisions.items[0].status!, /historical/);
   assert.equal(prior.revision, old.rev);
   assert.equal(prior.status, "superseded");
   db.select("b");
@@ -115,6 +122,7 @@ test("a link to one revision never becomes support for its replacement or siblin
   db.select("a");
   add(message("sibling", "a", "independent result"));
   assert.equal(next.inspect({ artifact, includeHistorical: true }).items.length, 0);
+  assert.deepEqual(next.inspect({ artifact }), next.inspect({ artifact: "unknown" }));
 });
 test("mechanical tool bookkeeping uses no inference; substantive observations still require interpretation", async (t) => {
   const { k, db, add } = setup(t);
@@ -205,10 +213,6 @@ test("only visible references, bounded safe metadata and explicit structured rec
     { artifact: "" },
     { artifact: "x".repeat(513) },
     { description: "OMIT" },
-    { version: "sk-123456789" },
-    { locator: "Bearer 123456789" },
-    { artifact: "https://user:pass@example.org/a" },
-    { artifact: "https://x.invalid/?signature=123" },
     { artifact: "a\nb" },
     { verified: true },
     { bytes: -1 },
@@ -236,7 +240,7 @@ test("only visible references, bounded safe metadata and explicit structured rec
   assert.throws(() => k.inspect({ artifact, query: "unrelated" }));
 });
 
-test("secret markers in text aren't sent to the worker or searchable as link metadata", async (t) => {
+test("credential-shaped observations and opaque labels are preserved; structural checks still apply", (t) => {
   const { db, add } = setup(t);
   const sensitive = [
     "https://alice:UnloggedSecret@example.org",
@@ -244,10 +248,19 @@ test("secret markers in text aren't sent to the worker or searchable as link met
     "-----BEGIN PRIVATE KEY-----\nUnloggedSecret\n-----END PRIVATE KEY-----",
   ];
   add(message("a", null, sensitive.join(" ")));
-  assert.doesNotMatch(db.pending(1)[0].text, /UnloggedSecret/);
-  add(message("b", "a", "ordinary"));
-  for (const description of sensitive)
-    assert.throws(() => prepareLinks(db, c, { ...meta, description, evidenceIds: ["b"] }));
+  assert.equal(db.pending(1)[0].text, sensitive.join(" "));
+  add(message("b", "a", "[redacted] is literal"));
+  for (const artifact of sensitive.slice(0, 2)) {
+    const [link] = prepareLinks(db, c, {
+      ...meta,
+      artifact,
+      version: "sk-123456789",
+      locator: "Bearer 123456789",
+      evidenceIds: ["b"],
+    });
+    assert.equal(link.artifact, artifact);
+  }
+  assert.throws(() => prepareLinks(db, c, { ...meta, description: sensitive[2], evidenceIds: ["b"] }));
 });
 test("observed Pi registration appears on the next tool turn and after reopening; forks isolate later links", async (t) => {
   const { runtime, requests, prompt, bind } = await fixture(t, [pmk]);
@@ -343,5 +356,74 @@ test("import remaps link receipts to historical evidence, without resolving a hi
   const related = catalog.open({ session: "new", parentFileHash: hash(file) })!;
   t.after(() => related.close());
   assert.equal(related.artifacts({ limit: 10, historical: true }).length, 0);
+  k.attach(related);
+  assert.deepEqual(
+    k.inspect({ scope: "project", artifact }),
+    k.inspect({ scope: "project", artifact: "unknown" }),
+  );
   assert.equal(readFileSync(file, "utf8"), text);
+});
+test("historical-only pages are exhaustive, filtered and revoked by an edit", (t) => {
+  const { k, db, link, add } = setup(t);
+  add(message("start", null, "value -70 ms; only on isolated trials"));
+  for (let i = 0; i < 5; i++) {
+    const common = {
+      artifact,
+      relation: "supports",
+      evidenceIds: ["start#0"],
+      description: `+70 ms shared ${i}`,
+      locator: '\\"'.repeat(110),
+    };
+    link(`first${i}`, common);
+    link(`new${i}`, { ...common, artifact: "revised", supersedes: `first${i}#0` });
+  }
+  const hint = k.inspect({ artifact }).historicalAssociation;
+  assert(hint);
+  const ids = [];
+  let cursor: number | undefined;
+  do {
+    const page = k.inspect({ artifact, ...hint, limit: 2, cursor });
+    assert(Buffer.byteLength(JSON.stringify(page.items)) <= 12000);
+    for (const item of page.items) {
+      assert.match(item.text, /-70 ms; only on isolated trials/);
+      assert(item.artifacts?.[0].superseded);
+      ids.push(item.artifacts[0].linkId);
+    }
+    cursor = page.cursor;
+  } while (cursor);
+  assert.deepEqual(
+    ids,
+    [4, 3, 2, 1, 0].map((i) => `first${i}#0`),
+  );
+  db.append({ id: "erase", target: "start", role: "edit", parentId: db.leaf, text: "" });
+  assert.deepEqual(k.inspect({ artifact }), k.inspect({ artifact: "unknown" }));
+  assert.equal(k.inspect({ artifact, ...hint }).items.length, 0);
+  assert.equal(k.metrics.calls, 0);
+});
+test("a project correction hint stays with the authorized reader and exact target", (t) => {
+  const { db, add, link } = setup(t);
+  add(message("seen", null, "visible observation"));
+  link("initial", { ...meta, evidenceIds: ["seen"] });
+  link("amend", { ...meta, artifact: "changed", evidenceIds: ["seen"], supersedes: "initial#0" });
+  const live = new SqliteStore(":memory:", "reader");
+  t.after(() => live.close());
+  const k = new Kernel(live, c, fake);
+  k.attach(db);
+  const query = { scope: "project" as const, artifact, evidenceIds: ["seen#0"] };
+  const cue = k.inspect(query).historicalAssociation;
+  assert(cue);
+  assert.equal(k.inspect({ artifact }).historicalAssociation, undefined);
+  assert.equal(k.inspect({ ...query, evidenceIds: ["absent#0"] }).historicalAssociation, undefined);
+  const [old] = k.inspect({ ...query, ...cue }).items;
+  assert.equal(old.artifacts?.[0].sourceRole, "toolResult");
+  assert(old.artifacts?.[0].superseded);
+  assert.equal(old.text, "visible observation");
+  const token = k.inspect({ query: "@open" }).view;
+  const other = new SqliteStore(":memory:", "different");
+  t.after(() => other.close());
+  k.attach(other);
+  assert.equal(k.inspect({ query: "@open", view: token }).state, "changed");
+  assert.deepEqual(k.inspect(query), k.inspect({ ...query, artifact: "unknown" }));
+  assert.equal(k.inspect({ ...query, ...cue }).items.length, 0);
+  assert.equal(k.metrics.calls, 0);
 });

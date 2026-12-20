@@ -1,3 +1,4 @@
+import { fake } from "./fake.js";
 import { analyze, replay } from "./replay.js";
 
 // Local only: omit per-case references from console reports.
@@ -7,11 +8,30 @@ const intervals = new Map<string, boolean>();
 const ids = new Map<string, number>();
 for (const file of files) {
   try {
-    const { annotations, settings: _, ...stats } = await replay(file, await analyze(file));
+    let inputBytes = 0,
+      outputBytes = 0;
+    const {
+      annotations,
+      settings: _,
+      ...stats
+    } = await replay(
+      file,
+      await analyze(file),
+      {},
+      {
+        ...fake,
+        async complete(...args) {
+          inputBytes += Buffer.byteLength(args[0]);
+          const result = await fake.complete(...args);
+          outputBytes += Buffer.byteLength(result);
+          return result;
+        },
+      },
+    );
     for (const a of annotations) if (!intervals.has(a.reference)) intervals.set(a.reference, a.timeScoped);
     for (const a of annotations)
       if (!ids.has(a.reference)) ids.set(a.reference, a.top5 ? 1 : a.next5 ? 2 : 0);
-    console.log(JSON.stringify(stats));
+    console.log(JSON.stringify({ ...stats, inputBytes, outputBytes }));
   } catch {
     console.error("Local replay failed");
     process.exitCode = 1;

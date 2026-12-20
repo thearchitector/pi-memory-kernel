@@ -7,6 +7,7 @@ import { config } from "../src/config.js";
 import { Kernel } from "../src/kernel.js";
 import { hash, type Source, split, toSource } from "../src/source.js";
 import { SqliteStore } from "../src/sqlite.js";
+import { normalization } from "../src/text.js";
 import { analyze, ancestry, entries, requireValid } from "../src/transcript.js";
 import { instruction, protocol, type Worker } from "../src/worker.js";
 import { fake } from "./fake.js";
@@ -34,6 +35,7 @@ export async function replay(
   const cfg = config();
   const settings = {
     version: "0.1.0",
+    normalization,
     worker: worker.name,
     protocol,
     prompt: hash(instruction),

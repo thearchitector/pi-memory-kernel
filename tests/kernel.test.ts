@@ -344,6 +344,11 @@ test("research: merge conditional evidence, competing hypotheses, links and sibl
   await k.drain();
   assert.equal(db.records({ limit: 4 }).length, 0);
   assert.equal(k.inspect({ recordIds: [lesson.id], includeHistorical: true }).items[0].status, "superseded");
+  assert.deepEqual(k.inspect({ recordIds: [lesson.id, task.id, hyp.id] }).items, []);
+  const current = k.inspect({ query: "weak" }).items;
+  assert(current.some((item) => item.id === root && item.status === "historical toolResult"));
+  assert(!current.some((item) => item.id === lesson.id));
+  assert.doesNotMatch(k.project().summary, /Weak helped|predictor mismatch|check the backward signal/);
   db.select(fork);
   assert.equal(db.history(lesson.id)[0].rev, merged.rev);
   assert.equal(db.records({ frontier: true, limit: 3 }).length, 2);

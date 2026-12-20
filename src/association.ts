@@ -16,15 +16,25 @@ export function excerpt(text: string, query: string[], width = 240) {
     .filter((h) => h.at >= 0);
   let start = 0,
     score = 0;
-  for (const { at } of hits) {
+  // When the same cues recur, discount windows dominated by a repeated
+  // banner. Never outweigh a distinct additional cue.
+  function repetition(s: string) {
+    const tokens = words(s);
+    return tokens.length >= 12 ? Math.max(0, 0.5 - new Set(tokens).size / tokens.length) : 0;
+  }
+  // First occurrences can be isolated banners. Compare the last cluster
+  // too. Keep one contiguous quote, never stitch two windows.
+  const positions = new Set(hits.flatMap(({ at, token }) => [at, lower.lastIndexOf(token)]));
+  for (const at of [...positions].sort((a, b) => a - b)) {
     const left = Math.max(0, Math.min(text.length - width, at - Math.floor(width / 3)));
     const window = lower.slice(left, left + width);
     const value = hits.reduce(
       (n, h) => n + (window.includes(h.token) ? 1 + Math.min(12, h.token.length) : 0),
       0,
     );
-    if (value > score) {
-      score = value;
+    const adjusted = value - (value >= score && positions.size > 1 ? repetition(window) : 0);
+    if (adjusted > score) {
+      score = adjusted;
       start = left;
     }
   }
@@ -53,12 +63,20 @@ function neighbors(store: MemoryStore, cue: string) {
   // A very common cue or a saturated result set is not discriminative.
   return results.length >= 6 ? [] : results.filter((p) => words(p.text).includes(cue));
 }
-export function associations(store: MemoryStore, seeds: Piece[], query: string[]) {
+export function associations(
+  store: MemoryStore,
+  seeds: Piece[],
+  query: string[],
+  rendered?: ReadonlyMap<string, string>,
+) {
   query = query.map((q) => q.toLowerCase().replace(/[./-]+$/, "")).filter(Boolean);
   const seen = new Set(seeds.map(ref));
   const proposals = new Map<string, Piece>();
   for (const p of seeds.slice(0, 3)) {
-    const body = excerpt(p.text, query, 320);
+    // Projection may select a different window or drop a seed entirely.
+    // Use the actual visible quote, not another occurrence elsewhere.
+    const body = rendered ? rendered.get(ref(p)) : excerpt(p.text, query, 320);
+    if (!body) continue;
     if (/\b(?:not|never|unrelated|except|exclude\w*|incomparable|ignore\w*|without|no)\b/i.test(body))
       continue;
     const cues = identifiers(body).filter((t) => !query.some((q) => q.toLowerCase().includes(t)));

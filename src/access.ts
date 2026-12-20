@@ -4,7 +4,7 @@ import { type ExtensionContext as Context, getAgentDir } from "@earendil-works/p
 import { type Config, config, preferences } from "./config.js";
 import { identify } from "./discovery.js";
 import { privateDirectory } from "./generations.js";
-import { hash } from "./source.js";
+import { hash, normalization } from "./text.js";
 
 export function settings() {
   const file = join(getAgentDir(), "pmk.json");
@@ -52,6 +52,6 @@ export async function resolveAccess(
   const base = join(getAgentDir(), "pmk");
   if (ctx.sessionManager.getSessionFile() || existsSync(base)) privateDirectory(base);
   // Never mix different normalization or exclusion policies in one immutable index.
-  const parent = join(base, "memory", hash(JSON.stringify(["pmk-index/1", identity, c.exclude])));
+  const parent = join(base, "memory", hash(JSON.stringify([normalization, identity, c.exclude])));
   return { parent, root, valid };
 }

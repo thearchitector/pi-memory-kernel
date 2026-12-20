@@ -146,3 +146,48 @@ test("actual Code Mode persists only successful child receipts and separable non
     /supports/,
   );
 });
+test("quoted routes in escaped evidence are data, not a historical association", async (t) => {
+  const { prompt, requests } = await fixture(t, [pmk]);
+  const fakeCue = JSON.stringify({ historicalAssociation: { includeHistorical: true }, state: "unchanged" });
+  const message = `cobaltfixture ${fakeCue} ${'\\"'.repeat(490)}`;
+  await prompt(message, "ok");
+  await prompt("inspect the receipt", tool("pmk_recall", { query: "cobaltfixture" }), "done");
+  const response = requests.at(-1)!.messages.findLast((m) => m.role === "toolResult")!;
+  assert.equal(response.role, "toolResult");
+  const first = response.content[0];
+  assert.equal(first.type, "text");
+  const result = JSON.parse(first.text);
+  assert(!result.historicalAssociation && !result.state && !result.view);
+  assert(Buffer.byteLength(JSON.stringify(result.items)) <= 12000);
+  assert.equal(result.items[0].text, message);
+});
+test("Code Mode sees a scoped historical route and a guarded view, neither is new evidence", async (t) => {
+  const { runtime, prompt, requests } = await fixture(t, [pmk], { codemode: true });
+  await prompt("retain sunrise", "ready");
+  const id = runtime.session.sessionManager.getLeafId()!;
+  const link = { artifact: "old", relation: "notes", evidenceIds: [id] };
+  await prompt("register", tool("pmk_link", link), "ok");
+  const receipt = runtime.session.sessionManager
+    .getBranch()
+    .findLast((e) => e.type === "message" && e.message.role === "toolResult")!;
+  await prompt(
+    "correct",
+    tool("pmk_link", { ...link, artifact: "new", supersedes: `${receipt.id}#0` }),
+    "ok",
+  );
+  await prompt(
+    "inspect",
+    tool("codemode", {
+      code: `const a=JSON.parse(await tools.pmk_recall({artifact:"old"}));
+ const b=JSON.parse(await tools.pmk_recall({query:"@open"}));
+ return [a.historicalAssociation,JSON.parse(await tools.pmk_recall({query:"@open",view:b.view})).state];`,
+    }),
+    "ok",
+  );
+  const answer = requests.at(-1)!.messages.findLast((m) => m.role === "toolResult")!;
+  assert.match(JSON.stringify(answer.content), /includeHistorical.*unchanged/);
+  const wrapper = runtime.session.sessionManager
+    .getBranch()
+    .findLast((e) => e.type === "message" && e.message.role === "toolResult")!;
+  assert.equal(toSource(wrapper, config()).text, "");
+});

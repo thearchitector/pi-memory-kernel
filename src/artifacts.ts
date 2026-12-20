@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Config } from "./config.js";
 import type { MemoryStore, RecordVersion, Ref } from "./contract.js";
-import { clean, cost, hash, idSchema } from "./text.js";
+import { cost, excluded, hash, idSchema } from "./text.js";
 
 // An identity is an opaque, case-sensitive label. Never resolve, open or fetch it.
 const field = (length: number) =>
@@ -60,19 +60,11 @@ export function fingerprint(link: ArtifactReceipt) {
   return hash(JSON.stringify(receipt.parse(link)));
 }
 
-// Reject rather than partially redact an identifier, which could alias two resources.
+// Reject explicitly excluded metadata rather than changing an opaque label.
 function safe(link: ArtifactReceipt, c: Config) {
   const { artifact, relation, locator, description, version, sha256 } = link;
   const fields = [artifact, relation, locator, description, version, sha256, link.tool];
-  if (
-    cost(JSON.stringify(link)) > 2304 ||
-    fields.some(
-      (s) =>
-        s &&
-        (clean(s, c) !== s ||
-          /(?:[a-z][\w+.-]*:\/\/[^/\s]*@|[?&](?:sig|signature|key|access_token|x-amz-signature)=)/i.test(s)),
-    )
-  )
+  if (cost(JSON.stringify(link)) > 2304 || fields.some((s) => s && excluded(s, c)))
     throw Error("unsafe metadata");
   return link;
 }
@@ -86,7 +78,7 @@ export function prepareLinks(db: MemoryStore, c: Config, args: unknown) {
   const links = new Map<string, ArtifactReceipt>();
   function add(evidence: Ref, r?: RecordVersion) {
     const p = db.evidence(evidence.id, evidence.part, evidence.digest);
-    if (!p || /\[(?:excluded|redacted)\]/.test(p.text)) throw Error("unavailable evidence");
+    if (!p || p.omission) throw Error("unavailable evidence");
     const link = safe(
       receipt.parse({
         ...meta,

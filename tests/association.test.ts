@@ -313,3 +313,133 @@ test("an invented project receipt cannot replace a mandatory local citation", as
   assert.throws(() => check([0], [1]), /project/);
   assert.equal(db.stats().coverage, 0);
 });
+test("a brief continuation keeps scope without turning isolated words into project matches", (t) => {
+  const db = session(t),
+    k = new Kernel(db, config(), fake);
+  k.attach(
+    library(t, "quartz permit only for winter", "permit denied in another district", "quartz unrelated"),
+  );
+  db.append({ id: "a", parentId: null, role: "user", text: "Reassess quartz permit" });
+  db.append({ id: "b", parentId: "a", role: "user", text: "Continue." });
+  for (let i = 0; i < 7; i++)
+    db.append({
+      id: `i${i}`,
+      parentId: db.leaf,
+      role: "toolResult",
+      text: `output${i} item${i} heartbeat${i}`,
+    });
+  const p = k.project();
+  assert.match(p.recall, /only for winter/);
+  assert.doesNotMatch(p.recall, /another district|quartz unrelated/);
+  assert.doesNotMatch(k.project(20000, "unrelated signal").recall, /only for winter/);
+  db.append({
+    id: "change",
+    parentId: db.leaf,
+    role: "user",
+    text: "Stop. Review lantern material instead.",
+  });
+  k.advance();
+  assert.doesNotMatch(k.project().recall, /only for winter/);
+  db.select("b");
+  db.append({ id: "omit", parentId: db.leaf, role: "edit", target: "a", text: "" });
+  assert.doesNotMatch(k.project().recall, /only for winter/);
+});
+
+test("a lone shared goal term does not make a second district relevant", (t) => {
+  const db = session(t),
+    k = new Kernel(db, config(), fake);
+  for (const [id, role, text] of [
+    ["right", "toolResult", "quartz permit only for winter"],
+    ["wrong", "toolResult", "quartz quarry in another district"],
+    ["goal", "user", "Reassess quartz permit"],
+    ["continue", "user", "Continue."],
+  ])
+    db.append({ id, role, text, parentId: db.leaf });
+  for (let i = 0; i < 7; i++)
+    db.append({
+      id: `m${i}`,
+      role: "toolResult",
+      text: `output${i} item${i} heartbeat${i}`,
+      parentId: db.leaf,
+    });
+  const p = k.project();
+  assert.match(p.recall, /only for winter/);
+  assert.doesNotMatch(p.recall, /another district/);
+});
+
+test("a second cue cluster can expose a qualification instead of a repeated banner", () => {
+  const observation = "helix Delta -3.09 mm versus warm reference; only below 8 C";
+  for (const filler of ["trace ".repeat(95), "⚠ ".repeat(240)]) {
+    const text = `helix banner\n${filler}Delta -3.09 kg unrelated\n${filler}${observation}`;
+    const snippet = excerpt(text, ["helix", "delta"], 160);
+    assert(snippet.includes(observation));
+    assert(snippet.includes("[…]") && snippet.isWellFormed());
+  }
+});
+test("an older goal does not hide the current action's exception inside a shared source", (t) => {
+  const db = session(t);
+  const k = new Kernel(db, config(), fake);
+  const action = "AXLE47 pressure fell -4 kPa; exclude cold trials";
+  const goal = "Determine weatherproof coating adhesion";
+  db.append({
+    id: "evidence",
+    parentId: null,
+    role: "toolResult",
+    text: `${goal}; standard range\n${"calibration ".repeat(74)}${action}`,
+  });
+  db.append({ id: "goal", parentId: db.leaf, role: "user", text: goal });
+  db.append({ id: "again", parentId: db.leaf, role: "user", text: "continue" });
+  db.append({ id: "work", parentId: db.leaf, role: "assistant", text: "check AXLE47" });
+  db.append({ id: "sensor", parentId: db.leaf, role: "toolResult", text: "AXLE47 readout" });
+  const p = k.project();
+  assert(p.recall.includes(action), p.recall);
+  assert.equal(p.header, k.project(20000, "calibration").header);
+  assert(k.inspect({ evidenceIds: ["evidence#0"] }).items[0].text.includes(goal));
+});
+
+test("automatic project excerpts distinguish old agent claims from tool observations", (t) => {
+  const db = session(t),
+    lib = session(t);
+  for (const [id, role] of [
+    ["assertion", "past:assistant"],
+    ["measurement", "past:toolResult"],
+  ])
+    lib.append({
+      id,
+      role,
+      text: `quartz interval ${id === "assertion" ? "32 hours" : "32 seconds"}`,
+      parentId: lib.leaf,
+    });
+  const k = new Kernel(db, config(), fake);
+  k.attach(lib);
+  db.append({ id: "user", role: "user", text: "quartz interval", parentId: null });
+  const p = k.project();
+  assert.match(p.recall, /assertion#0 past:assistant .*32 hours/);
+  assert.match(p.recall, /measurement#0 past:toolResult .*32 seconds/);
+  assert.equal(k.metrics.calls, 0);
+});
+test("a bridge hidden outside the selected action excerpt cannot promote a second source", (t) => {
+  const db = session(t);
+  const k = new Kernel(db, config(), fake);
+  const action = "AXLE47 pressure fell -4 kPa; exclude cold trials";
+  const goal = "Determine weatherproof coating adhesion";
+  db.append({
+    id: "other",
+    parentId: null,
+    role: "toolResult",
+    text: "DUNE29 archived alternate conditions",
+  });
+  db.append({
+    id: "evidence",
+    parentId: db.leaf,
+    role: "toolResult",
+    text: `${goal}; register DUNE29\n${"calibration ".repeat(74)}${action}`,
+  });
+  db.append({ id: "goal", parentId: db.leaf, role: "user", text: goal });
+  db.append({ id: "again", parentId: db.leaf, role: "user", text: "continue" });
+  db.append({ id: "work", parentId: db.leaf, role: "assistant", text: "check AXLE47" });
+  db.append({ id: "sensor", parentId: db.leaf, role: "toolResult", text: "AXLE47 readout" });
+  const p = k.project();
+  assert(p.recall.includes(action), p.recall);
+  assert.doesNotMatch(p.recall, /Possible association|alternate conditions/);
+});

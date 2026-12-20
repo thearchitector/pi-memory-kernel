@@ -38,8 +38,10 @@ export async function fixture(
   options: {
     extensionPath?: string;
     keep?: number;
+    exclude?: string[];
     auto?: boolean;
     registryWorker?: boolean;
+    beforeExtraction?: (prompt: string) => Promise<void>;
     codemode?: boolean;
     window?: number;
   } = {},
@@ -73,10 +75,13 @@ export async function fixture(
     api: "probe-api",
     models: [{ id: "extract", reasoning: true, contextWindow: 64000, maxTokens: 4096 }],
   });
-  if (options.registryWorker)
+  if (options.registryWorker || options.exclude)
     writeFileSync(
       join(agentDir, "pmk.json"),
-      JSON.stringify({ worker: { model: "probe/extract", reasoning: "medium" } }),
+      JSON.stringify({
+        worker: options.registryWorker ? { model: "probe/extract", reasoning: "medium" } : undefined,
+        exclude: options.exclude,
+      }),
     );
   const errors: string[] = [];
   const runtime = await createAgentSessionRuntime(
@@ -92,14 +97,21 @@ export async function fixture(
       // completions use this deterministic, tool-free test double.
       if (options.registryWorker) modelRuntime.registerNativeProvider(worker.provider);
       else {
+        const optionsForWorker = options.beforeExtraction;
         const stream = modelRuntime.streamSimple.bind(modelRuntime);
         modelRuntime.streamSimple = (model, context, options) => {
           const prompt = context.messages[0]?.content;
           if (context.tools || typeof prompt !== "string" || !prompt.includes(instruction))
             return stream(model, context, options);
           const response = createAssistantMessageEventStream();
-          void fake
-            .complete(prompt, options?.maxTokens ?? 4000, options?.signal ?? new AbortController().signal)
+          void Promise.resolve(optionsForWorker?.(prompt))
+            .then(() =>
+              fake.complete(
+                prompt,
+                options?.maxTokens ?? 4000,
+                options?.signal ?? new AbortController().signal,
+              ),
+            )
             .then((text) => response.end(fauxAssistantMessage(text)));
           return response;
         };

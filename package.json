@@ -38,6 +38,7 @@
     "analyze": "tsx bench/replay.ts analyze",
     "replay": "tsx bench/replay.ts replay",
     "evaluate": "tsx bench/evaluate.ts",
+    "opportunities": "tsx bench/opportunities.ts",
     "evaluate:live": "tsx bench/live.ts",
     "stress": "tsx bench/stress.ts",
     "smoke": "pnpm build && tsx --test tests/packed.smoke.ts"

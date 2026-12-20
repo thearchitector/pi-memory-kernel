@@ -12,6 +12,7 @@ import {
 import { type Audience, Generations, type Progress, type Snapshot } from "./generations.js";
 import { Kernel } from "./kernel.js";
 import { clean, cost, hash, type Source, toSource } from "./source.js";
+import { excluded, normalization, normalize } from "./text.js";
 import { analyze, ancestry, entries, requireValid, sessionDigest } from "./transcript.js";
 import { instruction, limits, protocol, type Worker, WorkerFailure } from "./worker.js";
 
@@ -53,10 +54,11 @@ export interface Plan {
   resume: boolean;
 }
 type Scope = Awaited<ReturnType<typeof discover>>;
+const allowed = (s: string, c: Config) => !excluded(s, c) && normalize(s) === s;
 async function selection(o: ImportOptions, expectedDigest?: string) {
   const paths = o.paths ?? [];
-  if (o.manifest !== undefined) requireValid(clean(o.manifest, o.config) === o.manifest);
-  for (const path of paths) requireValid(clean(path, o.config) === path);
+  if (o.manifest !== undefined) requireValid(allowed(o.manifest, o.config));
+  for (const path of paths) requireValid(allowed(path, o.config));
   const scope = await discover(o.cwd, o.sessionDir, o.audience.session, o.signal, paths, {
     protectedDirs: [o.parent, ...(o.agentDir ? [o.agentDir] : [])],
     manifest: o.manifest,
@@ -64,7 +66,7 @@ async function selection(o: ImportOptions, expectedDigest?: string) {
   });
   if (scope.entries)
     for (const [path, entry] of scope.entries)
-      if (entry.explicit && clean(path, o.config) !== path) throw new ManifestError(entry.line);
+      if (entry.explicit && !allowed(path, o.config)) throw new ManifestError(entry.line);
   return scope;
 }
 async function readSelected(scope: Scope, path: string, signal: AbortSignal) {
@@ -119,7 +121,7 @@ async function* events(file: Scope["sessions"][number], c: Config, signal: Abort
     const s = toSource(e, c);
     if ((!s.text && !s.links?.length) || (s.target && edits.get(s.target) !== s.id)) continue;
     const stampId = hash(
-      JSON.stringify([s.time || s.id, s.role, s.text, ...(s.links?.length ? [s.links] : [])]),
+      JSON.stringify([s.time || s.id, s.role, s.text, s.omission, ...(s.links?.length ? [s.links] : [])]),
     );
     const repeat = occurrences.get(stampId) ?? 0;
     occurrences.set(stampId, repeat + 1);
@@ -134,6 +136,7 @@ function policyKey({ worker, config: c }: ImportOptions) {
   return hash(
     JSON.stringify([
       "pmk-import/1",
+      normalization,
       protocol,
       hash(instruction),
       hash(documentInstruction),
@@ -156,7 +159,7 @@ async function fastCheck(scope: Scope, o: ImportOptions) {
     docs = [];
   for (const file of scope.sessions) digests.push(await sessionDigest(file.path, o.signal));
   for (const path of scope.documents) {
-    if (clean(path, o.config) !== path) continue;
+    if (!allowed(path, o.config)) continue;
     const raw = await readSelected(scope, path, o.signal);
     if (raw !== undefined) docs.push({ path, digest: hash(raw) });
   }
@@ -216,7 +219,7 @@ async function inventory(options: ImportOptions, scope: Scope, prior: Snapshot, 
     modified = 0,
     unchanged = 0;
   for (const path of scope.documents) {
-    if (clean(path, c) !== path) continue;
+    if (!allowed(path, c)) continue;
     const raw = await readSelected(scope, path, signal);
     if (raw === undefined) continue;
     const digest = hash(raw);
@@ -295,6 +298,7 @@ async function* stream(
         id,
         parentId,
         text: s.text,
+        omission: s.omission,
         links: remapLinks(s.links, remap),
         role: `past:${s.role}`,
         time: s.time,
@@ -308,13 +312,15 @@ async function* stream(
   for (const { path, digest } of manifest.docs) {
     const raw = await readSelected(scope, path, o.signal);
     requireValid(raw !== undefined && hash(raw) === digest);
-    const text = clean(raw, o.config);
+    const omit = excluded(raw, o.config);
+    const text = omit ? "[excluded]" : normalize(raw);
     if (!text) continue;
     const id = `d${hash(JSON.stringify([path, digest]))}`;
     const source: Source = {
       id,
       parentId,
       text: `${path}\n${text}`,
+      omission: omit ? "excluded" : undefined,
       role: /^(?:.*\/)?(?:AGENTS|CLAUDE|INSTRUCTIONS)\.md$/i.test(path)
         ? "project:instructions"
         : "project:artifact",
@@ -368,9 +374,9 @@ function extractionCache(
         return;
       }
       // Check decoded values as well as wire JSON (including escaped text).
-      let safe = clean(raw, c) === raw;
+      let safe = allowed(raw, c);
       const data = JSON.parse(raw, (_k, value) => {
-        if (typeof value === "string" && clean(value, c) !== value) safe = false;
+        if (typeof value === "string" && !allowed(value, c)) safe = false;
         return value;
       });
       if (safe) {

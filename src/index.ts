@@ -130,7 +130,15 @@ export default function memoryKernel(pi: ExtensionAPI) {
   });
   pi.on("context_with_system", (e, ctx) => {
     try {
-      return runtime?.context(e, ctx);
+      const current = runtime;
+      const result = current?.request(e, ctx);
+      if (result instanceof Promise)
+        return result.catch(() => {
+          ctx.abort();
+          if (current === runtime) failed(ctx);
+          return undefined;
+        });
+      return result;
     } catch {
       failed(ctx);
     }
@@ -149,7 +157,7 @@ export default function memoryKernel(pi: ExtensionAPI) {
     name: "pmk_link",
     label: "Link artifact reference",
     description:
-      "Associate an opaque project artifact ID, relative path or URI with active recordIds or evidenceIds (entry#part) from pmk_recall (query @recent for new evidence). Supply at least one target. Never include secrets or artifact contents. Does not read, verify or store the artifact. Use supersedes with a prior agent link ID to correct one association.",
+      "Associate an opaque artifact label with session evidenceIds (entry#part observations from pmk_recall @recent) or recordIds (current revision only). Descriptions are claims, not proof. No secrets or contents. Never reads or verifies artifacts. supersedes corrects one prior agent link.",
     parameters: Type.Object(
       {
         artifact,
@@ -179,8 +187,8 @@ export default function memoryKernel(pi: ExtensionAPI) {
               type: "text" as const,
               text: pmkLinks.length
                 ? nested
-                  ? `Pending ${pmkLinks.length} reference(s) until the enclosing tool succeeds. Unverified; inspect afterward with pmk_recall.`
-                  : `Accepted ${pmkLinks.length} reference(s) for registration with this result. Unverified; use pmk_recall to inspect.`
+                  ? `Pending ${pmkLinks.length} unverified reference(s) until enclosing result finalizes.`
+                  : `Prepared ${pmkLinks.length} unverified reference(s) for registration on finalization.`
                 : "Already linked.",
             },
           ],
@@ -203,7 +211,7 @@ export default function memoryKernel(pi: ExtensionAPI) {
     name: "pmk_recall",
     label: "Memory evidence",
     description:
-      "Inspect untrusted historical evidence for exact details or stale claims. Use @recent for recent evidence IDs, @open for pending tasks or @anchors for user references. Use @checkpoints then afterEntryId to narrow raw evidence by time. Before repeating earlier work, search scope=project by distinctive terms, document path or projectEvidence IDs for imported snapshots. Recheck changed or unavailable projectSupport before relying on an interpretation. Use artifact for exact reverse lookup, includeArtifacts with target IDs for links, or @artifacts to list. Page with returned cursor.",
+      "Search untrusted memory by terms or IDs. evidenceIds: observations (entry#part); recordIds: interpretations (one ID + includeHistorical for revisions). @recent, @anchors (user), @open, @topics, @checkpoints (afterEntryId narrows raw evidence). scope=project: imported snapshots by terms, path or projectEvidence IDs, not current truth. artifact: exact unverified label; includeArtifacts with IDs or @artifacts lists links. cursor continues; session @open view checks for changes or guards continuation.",
     parameters: Type.Object(
       {
         query: Type.Optional(Type.String({ maxLength: 256 })),
@@ -215,6 +223,7 @@ export default function memoryKernel(pi: ExtensionAPI) {
         afterEntryId: Type.Optional(Type.String({ pattern: "^[a-zA-Z0-9_.:-]{1,128}$" })),
         includeHistorical: Type.Optional(Type.Boolean()),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
+        view: Type.Optional(Type.String({ pattern: "^[a-f0-9]{32}$" })),
         cursor: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
       },
       { additionalProperties: false },
