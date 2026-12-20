@@ -36,6 +36,37 @@ To try PMK without installing it, skip `pi install` and launch `pi -e /absolute/
 
 Import is optional. Run it while Pi is idle and review the separate confirmation before proceeding.
 
+### Writing `AGENTS.md` and task prompts for PMK
+
+Put **lasting rules in `AGENTS.md`**, **the current objective in the prompt**, and **results in the work itself**. PMK can help recover why a choice was made. It doesn't know whether a build changed, a job finished or a decision still applies unless Pi sees evidence of it.
+
+- In `AGENTS.md`, name the sources of truth, who can act, what counts as success and what must be checked again. Keep changing run state and copied memory summaries out of the file.
+- In a task or resume prompt, name the decision, what changed, a distinctive identifier or path, and the limits on the next action. Stable names help lexical search. A bare “continue” is fine when the objective is already clear.
+- Ask for evidence when it could change the decision, not a lookup on every turn. A result already in context or a known, authorized file may be enough. Avoid routine `@open` scans, link quotas and separate memory diaries.
+
+Example `AGENTS.md` excerpt:
+
+```md
+The release owner approves timeout changes. Compare against the
+same build and workload. Use the original run receipts for measurements
+and the current configuration for deployed settings.
+
+If a previous decision matters and its rationale is missing, try
+pmk_recall with the run ID or linked receipt path. Check the cited
+observation and any later correction. Imported history isn't live state.
+
+When a result changes the plan, give the run ID, comparison, decision
+and what would justify revisiting it. Keep full logs in the project.
+```
+
+Example task prompt:
+
+> Revisit the timeout decision from run R42. Production now uses eight workers instead of one. Check whether the earlier result applies to this workload. Recommend a setting or identify the missing comparison. Don't deploy or start a new run.
+
+A useful finding might be: “R42 (`runs/R42/receipt.json`) recorded 9 timeouts per 1,000 requests at 2 s versus 2 at 5 s, **with one worker**. I found no matched eight-worker result. Keep the current setting pending that comparison.” If the receipt will matter again, [`pmk_link`](#linking-artifacts-to-memory) can associate its path with the observation. The link doesn't verify the numbers.
+
+For a handoff, include the relevant finding, scope, source locator and unresolved question in the brief. Don't assume another agent can see your session's IDs or links. Keep secrets out of prompts, tool output and references; PMK does not redact them.
+
 ## 2. How it works
 
 PMK separates **what happened**, **what it means**, and **what Pi needs right now**. The first two can grow with the session. Only the third has to fit in the next prompt.
