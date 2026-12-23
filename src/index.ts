@@ -95,8 +95,17 @@ export default function memoryKernel(pi: ExtensionAPI) {
     if (runtime?.active) runtime.nested.end(e, runtime.c);
   });
   pi.on("tool_result", (e) => (runtime?.active ? runtime.nested.finish(e) : undefined));
-  pi.on("agent_end", () => {
+  pi.on("agent_end", (_, ctx) => {
     runtime?.nested.clear();
+    // Boundary handlers can append edits after turn_end. Reconcile the
+    // saved branch so a quiet final tail is not left on a stale timer.
+    if (!runtime?.active || runtime.blocked || runtime.db.leaf === ctx.sessionManager.getLeafId()) return;
+    try {
+      runtime.sync(ctx);
+      runtime.maintain(ctx);
+    } catch {
+      failed(ctx);
+    }
   });
   pi.on("turn_end", async (e, ctx) => {
     runtime?.nested.clear();
@@ -210,8 +219,20 @@ export default function memoryKernel(pi: ExtensionAPI) {
   pi.registerTool({
     name: "pmk_recall",
     label: "Memory evidence",
+    outputSchema: Type.Object({
+      items: Type.Array(
+        Type.Object({ id: Type.String(), text: Type.String() }, { additionalProperties: true }),
+      ),
+      scope: Type.Optional(Type.String()),
+      warning: Type.String(),
+      cursor: Type.Optional(Type.Number()),
+      state: Type.Optional(Type.String()),
+      view: Type.Optional(Type.String()),
+      historicalAssociation: Type.Optional(Type.Object({ includeHistorical: Type.Boolean() })),
+      unavailable: Type.Optional(Type.Boolean()),
+    }),
     description:
-      "Search untrusted memory by terms or IDs. evidenceIds: observations (entry#part); recordIds: interpretations (one ID + includeHistorical for revisions). @recent, @anchors (user), @open, @topics, @checkpoints (afterEntryId narrows raw evidence). scope=project: imported snapshots by terms, path or projectEvidence IDs, not current truth. artifact: exact unverified label; includeArtifacts with IDs or @artifacts lists links. cursor continues; session @open view checks for changes or guards continuation.",
+      "Search untrusted memory by terms or IDs. Code Mode returns an object with items. evidenceIds: observations (entry#part); recordIds: interpretations (one ID + includeHistorical for revisions). @recent, @anchors (user), @open, @topics, @checkpoints (afterEntryId narrows raw evidence). scope=project: imported snapshots by terms, path or projectEvidence IDs, not current truth. artifact: exact unverified label; includeArtifacts with IDs or @artifacts lists links. cursor continues; session @open view checks for changes or guards continuation.",
     parameters: Type.Object(
       {
         query: Type.Optional(Type.String({ maxLength: 256 })),
@@ -228,15 +249,31 @@ export default function memoryKernel(pi: ExtensionAPI) {
       },
       { additionalProperties: false },
     ),
-    async execute(_, args, _signal, _update, ctx) {
+    async execute(callId, args, _signal, _update, ctx) {
       let text = "Memory unavailable or invalid lookup.";
+      let result: ReturnType<Runtime["kernel"]["inspect"]> | undefined;
       let projectRefs: string[] | undefined;
       try {
         if (runtime?.active) {
           if (!runtime.access.valid(ctx) || runtime.blocked) throw Error("incompatible scope");
           runtime.sync(ctx);
           if (runtime.active) {
-            const result = runtime.kernel.inspect(args);
+            // Only suppress the actual calling wrapper, never a matching
+            // historical action, an exact lookup, or an unrelated latest entry.
+            const parent = runtime.nested.parent(callId) ?? callId;
+            let id = ctx.sessionManager.getLeafId(),
+              requester: string | undefined;
+            for (let i = 0; parent && id && i < 16; i++) {
+              const entry = ctx.sessionManager.getEntry(id);
+              if (!entry) break;
+              if (entry.type === "message" && entry.message.role === "assistant") {
+                if (entry.message.content.some((b) => b.type === "toolCall" && b.id === parent))
+                  requester = id;
+                break;
+              }
+              id = entry.parentId;
+            }
+            result = runtime.kernel.inspect(args, requester);
             if (args.scope === "project") runtime.projectLookup(result.items.length > 0);
             text = JSON.stringify(result);
             if (args.scope === "project")
@@ -249,8 +286,15 @@ export default function memoryKernel(pi: ExtensionAPI) {
               ].slice(0, 8);
           }
         }
-      } catch {}
-      return { content: [{ type: "text", text }], details: projectRefs ? { projectRefs } : {} };
+      } catch {
+        result = undefined;
+      }
+      return {
+        content: [{ type: "text", text }],
+        details: projectRefs ? { projectRefs } : {},
+        // Strip optional undefined fields and deliver exactly the same JSON as text mode.
+        structuredContent: result ? JSON.parse(text) : { items: [], unavailable: true, warning: text },
+      };
     },
   });
   pi.registerCommand("pmk:status", {

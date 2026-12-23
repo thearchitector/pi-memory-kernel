@@ -17,6 +17,10 @@ pnpm exec tsx bench/transfer.ts --details --second
 pnpm exec tsx bench/lag.ts --allow-local tests/sample.jsonl
 pnpm stress
 pnpm stress 5000 --fault
+pnpm stress 100000 --automatic     # refresh with live focus, simulated native suffix
+pnpm exec tsx bench/experience.ts  # also run --small and --long separately
+pnpm exec tsx --test bench/experience-sdk.ts  # off vs installed source, simulated responses
+pnpm exec tsx --test bench/extraction.ts      # offline continuous load, virtual clock and scripted worker
 pnpm pack
 ```
 

@@ -10,7 +10,8 @@ import type { Worker } from "../src/worker.js";
 import { fake } from "./fake.js";
 
 const count = Number(process.argv[2] ?? 100000),
-  fault = process.argv.includes("--fault");
+  fault = process.argv.includes("--fault"),
+  automatic = process.argv.includes("--automatic");
 assert(Number.isInteger(count) && count >= 1000 && count % 1000 === 0);
 const root = mkdtempSync(join(tmpdir(), "pmk-stress-")),
   file = join(root, "session.db");
@@ -71,8 +72,17 @@ try {
       }
     }
     const query = `area${Math.floor((i + 999) / 125) % 53}`;
-    const start = performance.now(),
-      p = k.project(c.managedMaxTokens, query);
+    // Same stress stream, but exercise live query formation and the
+    // native-context path instead of passing an explicit topic descriptor.
+    const recent = automatic ? db.recent(5, 0) : [];
+    const project = k.project.bind(k) as (...args: unknown[]) => ReturnType<Kernel["project"]>;
+    const request = () =>
+      automatic
+        ? project(c.managedMaxTokens, undefined, true, false, () => new Set(recent.map((p) => p.digest)))
+        : k.project(c.managedMaxTokens, query);
+    const start = performance.now();
+    if (automatic) k.advance();
+    const p = request();
     refresh.push(performance.now() - start);
     assert.ok(!p.blocked && p.used <= 20000 && p.summary.includes("exact seed 179"));
     sum += p.used;
@@ -80,7 +90,7 @@ try {
     assert.ok(k.metrics.cacheBytes <= c.cacheMaxBytes);
     for (let j = 0; j < 5; j++) {
       const start = performance.now();
-      const reused = k.project(c.managedMaxTokens, query);
+      const reused = request();
       reuse.push(performance.now() - start);
       assert.equal(reused, p);
     }
@@ -105,6 +115,7 @@ try {
     JSON.stringify({
       count,
       fault,
+      automatic,
       seed: 17,
       hardware: cpus()[0].model,
       node: process.version,

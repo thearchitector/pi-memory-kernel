@@ -1,6 +1,13 @@
 import { associations, excerpt, ref, review } from "./association.js";
 import type { Config } from "./config.js";
 import type { MemoryStore, Piece, RecordVersion } from "./contract.js";
+import {
+  conditional,
+  continuation,
+  connected as evidenceContext,
+  objectiveHits,
+  type ReadRoutes,
+} from "./experience.js";
 import { cost, short } from "./source.js";
 
 // UTF-8 bytes plus reserves for Pi's native summary and custom message envelopes.
@@ -88,6 +95,15 @@ export function line(r: RecordVersion) {
   return `${prefix} PARTIAL (full record: pmk_recall) ${preview.join(" ")}`;
 }
 const open = (r: RecordVersion) => ["hypothesis", "obligation", "task"].includes(r.kind);
+function contextTerms(text: string) {
+  return [
+    ...new Set(
+      terms(text)
+        .map((t) => t.replace(/[./-]+$/, ""))
+        .filter((t) => t.length >= 3 && /\p{L}/u.test(t)),
+    ),
+  ].slice(0, 6);
+}
 const distinct = (rs: RecordVersion[]) => Array.from(new Map(rs.map((r) => [r.id, r])).values());
 function ranked(rs: RecordVersion[], query: string[], related: Set<string>) {
   const sorted = distinct(rs)
@@ -98,6 +114,7 @@ function ranked(rs: RecordVersion[], query: string[], related: Set<string>) {
         Math.max(1, 3 * query.length);
       const score =
         (0.4 * exact +
+          0.18 * Number(exact > 0 && (!!r.reopenWhen || conditional(value))) +
           0.2 / (i + 1) +
           0.2 * Number(open(r) || related.has(r.id)) +
           0.2 * Number(["lesson", "decision"].includes(r.kind)) +
@@ -131,6 +148,8 @@ export interface Projection {
   blockedBy?: "anchors" | "headroom";
   layers: { anchors: number; resident: number; frontier: number; recall: number };
   ids: string[];
+  // Counts for a projection, not claims of use or behavioral benefit.
+  recovery?: { reads: number; updates: number; continuations: number; suppressed: number };
 }
 export function project(
   db: MemoryStore,
@@ -143,6 +162,8 @@ export function project(
   artifacts: string[] = [],
   protectedOnly = false,
   automatic = false,
+  native?: ReadonlySet<string>,
+  reads?: ReadRoutes,
 ): Projection {
   const cap = Number.isFinite(budget) ? Math.min(Math.floor(budget), c.managedMaxTokens) : 0;
   const layers = { anchors: 0, resident: 0, frontier: 0, recall: 0 },
@@ -221,14 +242,60 @@ export function project(
   const adjacent = matches.slice(0, 2).flatMap((r) => db.records({ topic: r.topics[0], limit: 3 }));
   const selected = new Set(pins.map((p) => p.id));
   const seen = new Set<string>();
+  const duplicate = new Set<string>();
+  // Read a bounded live tail, independent of the pending prefix. These are
+  // pointers for verification, never evidence of a change in status.
+  const pending = frontier.length ? db.pending(1)[0] : undefined;
+  const tail = frontier.length ? db.recent(16, 0) : undefined;
+  const observations = (tail ?? [])
+    .filter((p) => !p.omission && ["toolResult", "bashExecution"].includes(p.role))
+    .map((p) => ({ p, words: new Set(contextTerms(p.text.slice(0, 384))) }));
+  const positions = new Map(tail?.map((p) => [ref(p), p.pos]));
+  const focusCues = automatic && tail?.[0]?.role === "user" ? contextTerms(tail[0].text) : query;
+  let warned = false;
+  const qualification = (r: RecordVersion) => {
+    if (!open(r) || !observations.length) return "";
+    const cues = contextTerms(r.statement);
+    // Missing from the live tail means earlier than the whole window.
+    const pos = positions.get(ref(r.evidence[0])) ?? -1;
+    const later = observations.filter(({ p }) => p.pos > pos);
+    const match = later.find(({ words }) => {
+      const hits = cues.filter((t) => words.has(t));
+      return hits.length >= 2 || hits.some((t) => /[\d._/-]/.test(t));
+    });
+    // With changed vocabulary there is no reliable edge. Only flag one
+    // focused proposal, and only point to a substantive observation.
+    if (!match && (warned || cues.filter((t) => focusCues.includes(t)).length < 2)) return "";
+    const observation = match ?? later.find(({ words }) => words.size >= 3);
+    if (!observation) return "";
+    const p = observation.p;
+    const state = pending && p.pos >= pending.pos ? "pending" : "later";
+    return `RECHECK (${state} ${p.role} ${ref(p)}; ${match ? "possible overlap" : "link unknown"}): `;
+  };
   const render = (rs: RecordVersion[], title: string, max: number) => {
     let out = "";
     for (const r of rs) {
       if (selected.has(r.id)) continue;
-      const s = `${out ? "" : title}\n${display(r)}`;
+      const key = JSON.stringify([
+        r.kind,
+        r.status,
+        r.statement,
+        r.conditions,
+        r.implication,
+        r.reopenWhen,
+        r.topics,
+        r.deps,
+        r.project,
+        r.evidence[0].digest,
+      ]);
+      if (automatic && !open(r) && duplicate.has(key)) continue;
+      const note = qualification(r);
+      const s = `${out ? "" : title}\n${note}${display(r)}`;
       if (cost(out) + cost(s) > max) continue;
       out += s;
+      if (note) warned = true;
       selected.add(r.id);
+      duplicate.add(key);
       seen.add(ref(r.evidence[0]));
       ids.push(r.id);
     }
@@ -259,18 +326,13 @@ export function project(
   const max = Math.min(c.recallMaxTokens, room(summaryCost)) - RECALL_WRAP;
   // An explicit continuation may have displaced the objective. This
   // affects only retrieval, never the order or authority of user sources.
-  const objective =
-    automatic && max >= 1800
-      ? db.anchors(4).find((p) => !/^(?:continue|proceed|go on|resume)[.! ]*$/i.test(p.text.trim()))
-      : undefined;
-  const goal = [
-    ...new Set(
-      terms(objective?.text ?? "")
-        .map((t) => t.replace(/[./-]+$/, ""))
-        .filter((t) => t.length >= 3 && /\p{L}/u.test(t)),
-    ),
-  ].slice(0, 6);
-  const combined = [...new Set([...query, ...goal])];
+  const objective = automatic && max >= 1800 ? db.anchors(12).find((p) => !continuation(p)) : undefined;
+  const goal = contextTerms(objective?.text ?? "");
+  // Do not carry an older assistant plan across a substantive user change.
+  const activity = automatic && max >= 1800 ? (tail ?? db.recent(16, 0)) : [];
+  const plan = activity.find((p) => p.role === "assistant" && p.part === 0 && p.pos > (objective?.pos ?? 0));
+  const working = plan && !omit.has(plan.id) ? contextTerms(plan.text) : [];
+  const combined = [...new Set([...query, ...goal, ...working])];
   // Within a long shared piece the older objective can be a denser
   // lexical cluster than the current observation. Keep the action window
   // when the leading identifier is present, even if only one term matches.
@@ -287,22 +349,15 @@ export function project(
       ? [primary]
       : combined;
   // An independent probe avoids flooding the shared lexical OR query.
-  const intentHits = (store: MemoryStore) =>
-    goal.length < 2
+  const intentHits = (store: MemoryStore, probes = goal) =>
+    probes.length < 2
       ? []
-      : store
-          .search({ query: goal.join(" "), limit: 8 })
-          .filter((p) => {
-            if (p.role === "user" || (store === db && omit.has(p.id))) return false;
-            const words = new Set(
-              p.text
-                .toLowerCase()
-                .match(/[\p{L}\p{N}_./-]+/gu)
-                ?.map((t) => t.replace(/[./-]+$/, "")),
-            );
-            return goal.filter((t) => words.has(t)).length >= 2;
-          })
-          .slice(0, 2);
+      : objectiveHits(
+          store
+            .search({ query: probes.join(" "), limit: 8 })
+            .filter((p) => p.role !== "user" && (store !== db || !omit.has(p.id))),
+          probes,
+        );
   function prioritize(current: Piece[], earlier: Piece[]) {
     // Preserve the primary action hit; a weak OR match need not outrank
     // a much closer objective match. Keep the existing two seed slots.
@@ -444,46 +499,114 @@ export function project(
     for (const r of records) if (!sources.has(ref(r.evidence[0]))) add(r.id, line(r));
     for (const p of hits.slice(2)) direct(p);
   }
+  // Without an owned summary there is no resident layer to backfill.
+  // Don't inject unrelated recent interpretations on an unmatched request.
+  const recovery = { reads: 0, updates: 0, continuations: 0, suppressed: 0 };
+  const relevant = new Set([...matches.map((r) => r.id), ...connected]);
+  const optional =
+    automatic && !hasSummary ? [...active, ...pool].filter((r) => relevant.has(r.id)) : [...active, ...pool];
   const available = max - cost(history) - cost(linked);
   let recall = "";
-  if (available > cost(title) + 50 && query.length) {
+  if (available > cost(title) + 50 && (query.length || goal.length >= 2 || working.length >= 2)) {
     const cue = focus.split(" ", 1)[0]?.toLowerCase();
+    const action = (p: Piece) => Number(p.text.toLowerCase().includes(cue));
     const hits = db
       .search({ query: query.join(" "), limit })
-      .sort(
-        (a, b) => Number(b.text.toLowerCase().includes(cue)) - Number(a.text.toLowerCase().includes(cue)),
+      .filter((p) => !omit.has(p.id) && p.role !== "user")
+      .sort((a, b) => action(b) - action(a));
+    let strong = false;
+    const useful = (p: Piece) => {
+      if (!strong) return true;
+      // Do not promote a weak goal fragment over a complete match. Keep
+      // independent action matches and explicitly paired goal observations.
+      const lower = p.text.toLowerCase();
+      return (
+        goal.filter((t) => lower.includes(t)).length >= Math.min(goal.length, 2) ||
+        query.some((t) => !goal.includes(t) && lower.includes(t))
       );
+    };
     const rendered = new Map<string, string>();
-    const direct = (p: Piece, via?: string) => {
-      if (omit.has(p.id) || p.role === "user" || (via && seen.has(ref(p)))) return;
+    const quoted = new Set<string>();
+    const direct = (p: Piece, via?: string, action?: string) => {
+      if (omit.has(p.id) || p.role === "user" || rendered.has(ref(p)) || (via && seen.has(ref(p)))) return;
+      // A direct quote includes the source framing and up to 350 code
+      // points. If even that lower bound cannot fit, skip adjacent lookups.
+      // Still account for native suppression when a digest can match.
+      const minimum = cost(ref(p)) + cost(p.role) + 5 + Math.min(350, p.text.length);
+      if (available - cost(recall) < minimum && (p.part > 0 || !native?.size)) return;
+      const { label, extra, change, after, redundant } = evidenceContext(db, p, combined, native);
+      const key = `${p.role}:${p.digest}`;
+      if (redundant) {
+        if (!seen.has(ref(p))) recovery.suppressed++;
+        seen.add(ref(p));
+        return;
+      }
+      if (!label && quoted.has(key)) return;
       const body = excerpt(p.text, via ? [via] : windowTerms(p), 350);
-      const snippet =
-        (recall ? "" : title) +
-        `\n${via ? `Possible association only via ${via}: ` : ""}${ref(p)} ${p.role} ${JSON.stringify(body)}`;
+      const route = action
+        ? `Historical read from ${action}: `
+        : via
+          ? `Possible association only via ${via}: `
+          : "";
+      const snippet = `${recall ? "" : title}\n${route}${ref(p)} ${p.role} ${JSON.stringify(body)}${label}`;
       if (cost(recall) + cost(snippet) > available) return;
+      if (extra && cost(recall) + cost(snippet) + cost(extra) <= available) {
+        recall += snippet + extra;
+        if (change) {
+          recovery.updates++;
+          seen.add(ref(change.update));
+          ids.push(ref(change.update));
+        }
+        if (after) {
+          recovery.continuations++;
+          seen.add(ref(after));
+          ids.push(ref(after));
+        }
+      } else recall += snippet;
+      if (action) recovery.reads++;
+      quoted.add(key);
       seen.add(ref(p));
       rendered.set(ref(p), body);
-      recall += snippet;
       ids.push(ref(p));
     };
 
     // With a crowded interpretation layer, still make room for the actual
     // matching observation. Do not crowd out open work under tiny budgets.
     if (available >= 1800) {
-      const seeds = prioritize(
-        hits.filter((p) => !omit.has(p.id) && p.role !== "user"),
-        intentHits(db),
-      ).slice(0, 2);
+      const route = reads?.match(
+        db,
+        automatic
+          ? [...activity.slice(0, 2).map((p) => p.text), objective?.text ?? "", plan?.text ?? ""].join("\n")
+          : focus,
+      );
+      if (route) direct(route.piece, undefined, route.action);
+      const earlier = intentHits(db);
+      strong =
+        automatic &&
+        (earlier.length > 0 || !!route) &&
+        goal.length > 0 &&
+        query.some((t) => goal.includes(t));
+      const candidates = hits.filter(useful);
+      if (automatic)
+        candidates.sort(
+          (a, b) => action(b) - action(a) || Number(conditional(b.text)) - Number(conditional(a.text)),
+        );
+      if (earlier.length < 2 && working.length >= 2) earlier.push(...intentHits(db, working));
+      const seeds = prioritize(candidates, earlier).slice(0, 2);
       for (const p of seeds) direct(p);
       for (const { piece, cue } of associations(db, seeds, combined, rendered)) direct(piece, cue);
     }
-    recall += render([...active, ...pool], recall ? "" : title, available - cost(recall));
-    for (const p of hits) if (!seen.has(ref(p))) direct(p);
-  } else if (available > 0) recall = render([...active, ...pool], title, available);
+    recall += render(optional, recall ? "" : title, available - cost(recall));
+    for (const p of hits) {
+      if (seen.has(ref(p))) continue;
+      if (!useful(p)) continue;
+      direct(p);
+    }
+  } else if (available > 0) recall = render(optional, title, available);
   recall = linked + recall + history;
   layers.recall = recall ? cost(recall) + RECALL_WRAP : 0;
   const used = summaryCost + layers.recall;
   if (used > cap || used !== Object.values(layers).reduce((a, b) => a + b, 0))
     throw Error("budget violation");
-  return { header, summary, recall, used, blocked: false, layers, ids };
+  return { header, summary, recall, used, blocked: false, layers, ids, recovery };
 }

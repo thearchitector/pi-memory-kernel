@@ -55,6 +55,9 @@ export type Checkpoint = { key: string; leaf: string; kept: string; summary: str
 export type Search = {
   query?: string;
   phrase?: boolean;
+  // Host-only filters, applied before ranking/pagination.
+  omitId?: string;
+  omitFirst?: string;
   historical?: boolean;
   afterEntryId?: string;
   limit: number;
@@ -71,17 +74,19 @@ export interface MemoryStore {
   readonly epoch: string;
   readonly policy: number;
   readonly frontierRevision: number;
+  observationKey(): string;
   origin(id: string): Origin | undefined;
   append(s: Source): void;
   select(id: string | null): void;
   pending(limit: number): Piece[];
   focus(): Piece[];
-  recent(limit: number, offset: number): Piece[];
+  recent(limit: number, offset: number, omitId?: string): Piece[];
   preceding(id: string): string[];
   anchors(limit: number, offset?: number): Piece[];
   anchorRuns(limit: number): (Piece & { repeats: number })[];
   evidence(id: string, part?: number, digest?: string): Piece | undefined;
   search(opts: Search): Hit[];
+  disposition(piece: Piece): { record: string; revision: string; status: string; update: Piece } | undefined;
   artifacts(opts: ArtifactSearch): ArtifactHit[];
   artifactKeys(cues: string[]): string[];
   boundaries(limit: number, offset: number): string[];

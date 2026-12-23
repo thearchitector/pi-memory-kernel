@@ -1,7 +1,8 @@
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { type ArtifactHit, type ArtifactSearch, fingerprint } from "./artifacts.js";
 import type { Checkpoint, Job, MemoryStore, Piece, RecordVersion, Search } from "./contract.js";
-import { hash, type Origin, type Source, split } from "./source.js";
+import { ExtractionQueue } from "./queue.js";
+import { cost, hash, type Origin, type Source, split } from "./source.js";
 import type { FailureCode } from "./worker.js";
 
 const schema = `
@@ -81,6 +82,23 @@ export class SqliteStore implements MemoryStore {
   private db: DatabaseSync;
   private sql = new Map<string, StatementSync>();
   private nested = false;
+  private queue?: ExtractionQueue;
+  private delta?: { pieces: number; admitted: number; covered: number; committed: number; reset: boolean };
+  // Track only the active runtime. Navigation, edits and reactivated jobs
+  // can move both ends of the queue; reconcile once per outer transaction.
+  trackQueue() {
+    this.queue ??= new ExtractionQueue();
+    this.resetQueue();
+    return this.queue;
+  }
+  private resetQueue() {
+    const n = this.cursor.n;
+    const { lag, bytes } = this.one(
+      "SELECT count(*) lag, coalesce(sum(octet_length(body)),0) bytes FROM live JOIN piece USING(pid) WHERE n>?",
+      n,
+    );
+    this.queue!.reset(lag, bytes, this.one("SELECT count(*) covered FROM live WHERE n<=?", n).covered);
+  }
   policy = 0;
   // Runtime only. Generation fences edits/navigation; reactivation of an
   // already stored descendant may also restore previously committed jobs.
@@ -157,18 +175,27 @@ export class SqliteStore implements MemoryStore {
     const g = this.generation;
     this.db.exec("BEGIN IMMEDIATE");
     this.nested = true;
+    this.delta = this.queue ? { pieces: 0, admitted: 0, covered: 0, committed: 0, reset: false } : undefined;
+    let result: T;
     try {
       if (this.one("SELECT generation FROM state").generation !== g) throw Error("writer fenced");
-      const result = fn();
+      result = fn();
       this.db.exec("COMMIT");
-      return result;
     } catch (e) {
+      this.delta = undefined;
       this.db.exec("ROLLBACK");
       this.generation = g;
       throw e;
     } finally {
       this.nested = false;
     }
+    const delta = this.delta;
+    this.delta = undefined;
+    if (delta) {
+      if (delta.reset || this.generation !== g) this.resetQueue();
+      else this.queue!.update(delta.pieces, delta.admitted, delta.covered, delta.committed);
+    }
+    return result;
   }
   origin(id: string): Origin | undefined {
     const row = this.one("SELECT data FROM origins JOIN path USING(id) WHERE id=?", id);
@@ -367,7 +394,11 @@ export class SqliteStore implements MemoryStore {
           ).lastInsertRowid;
           this.run("INSERT INTO raw(rowid,body) VALUES(?,?)", pid, body);
         }
-      }
+        if (this.delta) {
+          this.delta.pieces += i;
+          this.delta.admitted += cost(s.text);
+        }
+      } else if (this.delta) this.delta.reset = true;
       this.activate(s.id, s.role, s.target);
       if (s.role === "user" || s.target || s.links?.length) this.policy++;
       if (!existing && s.links?.length) this.storeLinks(s);
@@ -563,12 +594,27 @@ export class SqliteStore implements MemoryStore {
       id,
     ).map((r) => String(r.id));
   }
-  recent(limit: number, offset: number) {
+  recent(limit: number, offset: number, omitId?: string) {
     return this.all(
-      `SELECT ${cols} FROM live l JOIN piece p USING(pid) ORDER BY l.n DESC LIMIT ? OFFSET ?`,
+      `SELECT ${cols} FROM live l JOIN piece p USING(pid) ${omitId ? "WHERE p.id<>?" : ""} ORDER BY l.n DESC LIMIT ? OFFSET ?`,
+      ...(omitId ? [omitId] : []),
       bound(limit),
       offset,
     ).map(checked);
+  }
+  // Fence a projection lease when a later observation changes, even if
+  // the final piece is the same routine acknowledgment on every turn.
+  // Only read metadata for the bounded window used by qualification.
+  observationKey() {
+    if (!this.one("SELECT 1 FROM head WHERE open=1 LIMIT 1")) return "";
+    const seen = new Set<string>();
+    for (const row of this.all(
+      `SELECT l.role,p.digest,l.n>(SELECT coalesce(max(n),0) FROM applied) pending
+       FROM (SELECT * FROM live ORDER BY n DESC LIMIT 16) l JOIN piece p USING(pid)
+       WHERE l.role IN ('toolResult','bashExecution') AND p.omission IS NULL ORDER BY l.n DESC`,
+    ))
+      seen.add(`${row.role}:${row.digest}:${row.pending}`);
+    return hash([...seen].join(";"));
   }
   focus(): Piece[] {
     // Keep an assistant cue even when a single long result occupies all
@@ -624,6 +670,38 @@ export class SqliteStore implements MemoryStore {
       offset,
     ).map((r) => String(r.id));
   }
+  // A disposition belongs to an interpretation, never to the raw event itself.
+  // Look through applied predecessors (the last revision may have dropped a
+  // citation), then follow only a fresh source from the current change.
+  disposition(piece: Piece) {
+    const row = this.one(
+      `SELECT v.data,j.start,j.end FROM piece p JOIN live l USING(pid)
+       JOIN citation c USING(pid) JOIN version old ON old.v=c.v
+       JOIN applied a ON a.k=old.k JOIN head h ON h.r=old.r
+       JOIN version v ON v.v=h.v JOIN job j ON j.k=v.k
+       WHERE p.id=? AND p.part=? AND p.digest=? AND old.v<>h.v
+       AND (v.status IN ('contradicted','superseded','resolved','stale')
+         OR (json_extract(v.data,'$.operation') IN ('UPDATE','MERGE','FRONTIER_UPDATE')
+             AND json_extract(v.data,'$.statement','$.conditions','$.implication','$.reopenWhen')
+               <>json_extract(old.data,'$.statement','$.conditions','$.implication','$.reopenWhen')))
+       ORDER BY j.end DESC,h.r LIMIT 1`,
+      piece.id,
+      piece.part,
+      piece.digest,
+    );
+    if (!row) return;
+    const version = read(row);
+    for (const x of version.evidence) {
+      const update = this.evidence(x.id, x.part, x.digest);
+      if (update && update.pos >= row.start && update.pos <= row.end)
+        return {
+          record: version.id,
+          revision: version.rev,
+          status: version.status === "proposed" ? "revised" : version.status,
+          update,
+        };
+    }
+  }
   search(o: Search) {
     const q = match(o.query ?? "", o.phrase);
     if (!q && !o.ids?.length) return [];
@@ -646,24 +724,27 @@ export class SqliteStore implements MemoryStore {
     ) {
       const both = this.one(
         `WITH hits AS MATERIALIZED (
-        SELECT n FROM raw JOIN live ON live.pid=raw.rowid WHERE raw MATCH ?
+        SELECT n FROM raw JOIN live ON live.pid=raw.rowid WHERE raw MATCH ? ${o.omitId ? "AND live.id<>?" : ""}
       ), boundary AS (
         SELECT coalesce(max(pos),0)*1000000 n FROM path JOIN source USING(id)
         WHERE role='compaction' AND pos*1000000<(SELECT max(n) FROM hits)
       ) SELECT min(n) first,max(n) last FROM hits WHERE n>(SELECT n FROM boundary)`,
         q.replaceAll(" OR ", " AND "),
+        ...(o.omitId ? [o.omitId] : []),
       );
       if (both.last != null) {
-        const best = this.search({ query: o.query, limit: 1 })[0];
+        const best = this.search({ query: o.query, limit: 1, omitId: o.omitId })[0];
         if (best) bookends.push(best.pos, both.last, both.first);
       }
     }
     const priority = bookends.length ? "CASE l.n WHEN ? THEN 0 WHEN ? THEN 1 WHEN ? THEN 2 ELSE 3 END," : "";
     const order = !q ? "p.id,p.part" : o.phrase ? "raw.rowid" : `${priority}${proximity}raw.rank,l.n DESC`;
     const rows = this.all(
-      `SELECT ${cols}${q && !o.phrase ? ",raw.rank rank" : ""} FROM ${q ? "raw JOIN piece p ON p.pid=raw.rowid" : "piece p"} JOIN live l ON p.pid=l.pid WHERE ${q ? "raw MATCH ?" : "1"} ${o.ids ? "AND p.id IN (SELECT value FROM json_each(?))" : ""} ${o.afterEntryId ? "AND l.n>=(SELECT (pos+1)*1000000 FROM path WHERE id=?)" : ""} ORDER BY ${order} LIMIT ? OFFSET ?`,
+      `SELECT ${cols}${q && !o.phrase ? ",raw.rank rank" : ""} FROM ${q ? "raw JOIN piece p ON p.pid=raw.rowid" : "piece p"} JOIN live l ON p.pid=l.pid WHERE ${q ? "raw MATCH ?" : "1"} ${o.ids ? "AND p.id IN (SELECT value FROM json_each(?))" : ""} ${o.omitId ? "AND p.id<>?" : ""} ${o.omitFirst ? "AND NOT (p.id=? AND p.part=0)" : ""} ${o.afterEntryId ? "AND l.n>=(SELECT (pos+1)*1000000 FROM path WHERE id=?)" : ""} ORDER BY ${order} LIMIT ? OFFSET ?`,
       ...(q ? [q] : []),
       ...(o.ids ? [JSON.stringify(o.ids)] : []),
+      ...(o.omitId ? [o.omitId] : []),
+      ...(o.omitFirst ? [o.omitFirst] : []),
       ...(o.afterEntryId ? [o.afterEntryId] : []),
       ...bookends,
       ...(proximity ? words : []),
@@ -862,6 +943,10 @@ export class SqliteStore implements MemoryStore {
         j.key,
       );
       this.install(j.end, j.key);
+      if (this.delta) {
+        this.delta.covered += parts.length;
+        for (const p of parts) this.delta.committed += cost(p.text);
+      }
       if (changes.length) this.policy++;
       if (changes.some((r) => ["task", "obligation", "hypothesis"].includes(r.kind))) this.frontierRevision++;
     });
@@ -890,11 +975,13 @@ export class SqliteStore implements MemoryStore {
     return {
       ...this.one(
         `SELECT (SELECT count(*) FROM path) entries,(SELECT count(*) FROM piece) pieces,
-          (SELECT count(*) FROM head) records,(SELECT count(*) FROM live WHERE n>?) lag,
-          (SELECT count(*) FROM live WHERE n<=?) coverage,(SELECT count(*) FROM applied) jobs,
+          (SELECT count(*) FROM head) records,coalesce(?,(SELECT count(*) FROM live WHERE n>?)) lag,
+          coalesce(?,(SELECT count(*) FROM live WHERE n<=?)) coverage,(SELECT count(*) FROM applied) jobs,
           (SELECT count(*) FROM job j JOIN live l ON l.n=j.end AND l.id=j.cutoff
             WHERE status='failed' AND j.prev=? AND j.epoch=?) failures`,
+        this.queue?.lag ?? null,
         n,
+        this.queue?.coverage ?? null,
         n,
         k,
         this.epoch,

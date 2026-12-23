@@ -14,13 +14,14 @@ import type {
 import { buildSessionProjection, findCutPoint, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type Access, workerModel } from "./access.js";
 import type { Config } from "./config.js";
-import { contextEstimate, keptEstimate } from "./context.js";
+import { contextEstimate, keptEstimate, nativeDigests } from "./context.js";
 import { type ImportSelection, identify } from "./discovery.js";
 import { Generations, type Progress, privateDirectory } from "./generations.js";
 import { bootstrap } from "./import.js";
 import { Kernel, mechanical } from "./kernel.js";
 import { NestedResults } from "./nested.js";
 import { headroom, RECALL_WRAP, SUMMARY_WRAP } from "./projection.js";
+import { type ExtractionQueue, tailDelay } from "./queue.js";
 import { cost, hash, toSource } from "./source.js";
 import { SqliteStore } from "./sqlite.js";
 import { formatStatus } from "./status.js";
@@ -143,7 +144,10 @@ export class Runtime {
   private retryAt = 0;
   private probing = false;
   private extraction?: Promise<boolean>;
-  private catchUpTimedOut = false;
+  private readonly queue: ExtractionQueue;
+  private wakeAt: number | null = null;
+  private nextTail = 0;
+  private lastCheckpoint: string | null = null;
   private task?: Promise<void>;
   private wake?: ReturnType<typeof setTimeout>;
   private controller = new AbortController();
@@ -161,6 +165,10 @@ export class Runtime {
     deferred: 0,
     pressureRequests: 0,
     recallRequests: 0,
+    readRoutes: 0,
+    updates: 0,
+    continuations: 0,
+    suppressed: 0,
     projectRequests: 0,
     projectItems: 0,
     projectLookups: 0,
@@ -191,6 +199,7 @@ export class Runtime {
     try {
       this.kernel = new Kernel(this.db, c, resolveWorker(ctx, c, this.totals.worker, access));
       this.sync(ctx, true);
+      this.queue = this.db.trackQueue();
     } catch (e) {
       this.db.close();
       throw e;
@@ -200,7 +209,9 @@ export class Runtime {
     const s = toSource(e, this.c);
     if (s.target) this.kernel.abort();
     this.db.append(s);
+    this.kernel.observeRead(e);
     if (e.type !== "compaction") return;
+    this.kernel.reset();
     this.nextPressureCheck = 0;
     this.transient = undefined;
     this.owned =
@@ -227,6 +238,7 @@ export class Runtime {
       // A later boundary handler may discard a draft without appending an entry.
       if (this.draft) {
         this.db.cancel(this.draft);
+        this.lastCheckpoint = "early draft discarded";
         this.draft = undefined;
         this.nextPressureCheck = 0;
       }
@@ -243,6 +255,7 @@ export class Runtime {
     const reset = full || at !== this.leaf;
     if (reset) {
       this.kernel.abort();
+      this.kernel.reads.clear();
       this.owned = undefined;
       this.otherOwner = false;
     }
@@ -257,13 +270,21 @@ export class Runtime {
     // manual session_compact notification for them. Trust only the branch.
     if (this.draft) {
       if (this.db.checkpoint()?.key === this.draft) {
+        this.lastCheckpoint = "early confirmed";
         this.totals.proactive++;
         this.totals.compactions++;
         this.post = true;
-      } else this.db.cancel(this.draft);
+      } else {
+        this.db.cancel(this.draft);
+        this.lastCheckpoint = "early draft discarded";
+      }
       this.draft = undefined;
     }
     if (reset) this.nextPressureCheck = 0;
+    if (reset || entries.some((e) => e.type === "context_edit")) {
+      this.nextTail = 0;
+      if (!this.workerFailures) this.clearWake();
+    }
     const checkpoint = entries.findLast((e) => e.type === "compaction");
     if (reset || checkpoint) {
       this.recoveryThrough =
@@ -286,7 +307,7 @@ export class Runtime {
     if (this.closed) return;
     this.closed = true;
     this.nested.clear();
-    clearTimeout(this.wake);
+    this.clearWake();
     this.controller.abort();
     this.importing?.abort();
     this.project?.close();
@@ -308,16 +329,46 @@ export class Runtime {
   }
   private fallback(ctx: Context, reason: string) {
     this.totals.fallbacks++;
+    this.lastCheckpoint = `fallback: ${reason}`;
     this.warn(ctx, `${reason}; native fallback (outside PMK budget)`);
     return undefined;
   }
   get active() {
     return !this.paused && !this.closed && !this.otherOwner;
   }
-  private schedule(ctx: Context, delay: number) {
+  private clearWake() {
     clearTimeout(this.wake);
-    this.wake = setTimeout(() => this.maintain(ctx, true), delay);
+    this.wake = undefined;
+    this.wakeAt = null;
+  }
+  private schedule(ctx: Context, delay: number) {
+    const at = Date.now() + delay;
+    if (this.wakeAt !== null && this.wakeAt <= at) return;
+    this.clearWake();
+    this.wakeAt = at;
+    this.wake = setTimeout(() => {
+      this.clearWake();
+      const wake = () => {
+        if (
+          this.active &&
+          !this.blocked &&
+          this.access.valid(ctx) &&
+          ctx.sessionManager.getLeafId() === this.leaf
+        )
+          this.maintain(ctx, true);
+      };
+      if (this.task) void this.task.then(wake);
+      else wake();
+    }, delay);
     this.wake.unref();
+  }
+  private resume(ctx: Context) {
+    if (!this.active || this.blocked || this.busy || this.workerFailures >= 2) return;
+    if (!this.queue.lag) {
+      this.clearWake();
+      return;
+    }
+    this.schedule(ctx, Math.max(100, this.retryAt - Date.now() + 1));
   }
   // Imports hold exclusive runtime access. Only an actual provider dispatch
   // followed by commit can close the circuit, not a local outcome or cache hit.
@@ -335,10 +386,15 @@ export class Runtime {
     this.probing = this.workerFailures >= 2 && !local;
     const before = dispatched();
     try {
-      const progress = await kernel.run(signal, force || !!this.workerFailures, !this.workerFailures);
+      const progress = await kernel.run(
+        signal,
+        force || !!this.workerFailures,
+        !this.workerFailures,
+        kernel === this.kernel,
+      );
       if (progress && dispatched() > before && this.workerFailures) {
         this.workerFailures = this.retryAt = 0;
-        clearTimeout(this.wake);
+        this.clearWake();
         this.failure = "";
         ctx.ui.setStatus("pmk", undefined);
       }
@@ -348,8 +404,8 @@ export class Runtime {
         !this.active ||
         !this.access.valid(ctx) ||
         (this.blocked && kernel === this.kernel) ||
-        ((signal.aborted || (error instanceof WorkerFailure && error.code === "aborted")) &&
-          !this.catchUpTimedOut)
+        signal.aborted ||
+        (error instanceof WorkerFailure && error.code === "aborted")
       ) {
         if (this.probing && dispatched() > before) this.retryAt = Date.now() + probeDelay;
         throw new WorkerFailure("aborted");
@@ -358,14 +414,10 @@ export class Runtime {
         this.warn(ctx, "local archival unavailable");
         throw new WorkerFailure("commit");
       }
-      const failure = this.catchUpTimedOut
-        ? new WorkerFailure("timeout")
-        : error instanceof WorkerFailure
-          ? error
-          : new WorkerFailure("job");
+      const failure = error instanceof WorkerFailure ? error : new WorkerFailure("job");
       this.lastFailure = failure.code;
       this.workerFailures++;
-      clearTimeout(this.wake);
+      this.clearWake();
       if (this.workerFailures === 1) {
         this.retryAt = Date.now() + retryDelay;
         if (!this.blocked) this.schedule(ctx, retryDelay + 1);
@@ -395,19 +447,39 @@ export class Runtime {
     return this.extraction;
   }
   maintain(ctx: Context, automatic = false) {
-    if (!this.active || this.blocked || this.task || this.busy || !this.access.valid(ctx)) return;
+    if (!this.active || this.blocked || this.busy || !this.access.valid(ctx)) return;
+    if (this.task) {
+      // Navigation or a fresh kick can race the cancelled job's finalizer.
+      if (!this.extraction && this.queue.lag) this.resume(ctx);
+      return;
+    }
     this.task = this.maintainBatch(ctx, automatic).finally(() => {
       this.task = undefined;
     });
   }
   private async maintainBatch(ctx: Context, automatic: boolean) {
     try {
-      for (let i = 0; i < 4 && !this.blocked && !this.busy && this.active; i++) {
-        if (!(await this.extract(ctx, this.controller.signal, this.recoveryThrough !== undefined, automatic)))
+      for (let i = 0; i < 4 && !this.blocked && !this.busy && this.active && this.queue.lag; i++) {
+        let force = this.recoveryThrough !== undefined;
+        if (!force && !this.extraction && !this.workerFailures && !this.kernel.triggered()) {
+          // The deadline belongs to the oldest piece, not the most recent
+          // kick. New activity cannot postpone it or spend another idle call.
+          const delay = Math.max(this.queue.due, this.nextTail) - Date.now();
+          if (delay > 0) {
+            this.schedule(ctx, delay);
+            return;
+          }
+          this.nextTail = Date.now() + tailDelay;
+          force = true;
+        }
+        if (!this.workerFailures) this.clearWake();
+        const generation = this.db.generation;
+        if (!(await this.extract(ctx, this.controller.signal, force, automatic))) {
+          if (this.active && this.db.generation !== generation) this.resume(ctx);
           return;
+        }
       }
-      if (this.active && !this.blocked && !this.busy && !this.workerFailures && this.db.pending(1).length)
-        this.schedule(ctx, 100);
+      this.resume(ctx);
     } catch {
       if (this.active) this.warn(ctx, "maintenance unavailable");
     }
@@ -497,29 +569,39 @@ export class Runtime {
     early: boolean,
   ) {
     const decline = (reason: string) => {
-      if (early) this.totals.deferred++;
-      else this.fallback(ctx, reason);
+      if (early) {
+        this.lastCheckpoint = `deferred: ${reason}`;
+        this.totals.deferred++;
+      } else this.fallback(ctx, reason);
       return undefined;
     };
     const start = performance.now();
     this.busy = true;
-    const expired = () => performance.now() - start >= this.c.compactionCatchUpTimeoutMs;
-    const timeout = AbortSignal.timeout(this.c.compactionCatchUpTimeoutMs),
-      signal = AbortSignal.any([timeout, ...(abort ? [abort] : []), this.controller.signal]);
-    const cancel = () => {
-      this.catchUpTimedOut = timeout.aborted;
-      this.kernel.abort();
-    };
+    const end = Date.now() + this.c.compactionCatchUpTimeoutMs;
+    const remaining = () =>
+      Math.min(end - Date.now(), this.c.compactionCatchUpTimeoutMs - (performance.now() - start));
+    // Only the wait belongs to the checkpoint. A healthy shared job keeps
+    // its original deadline, lease and branch fence after we stop waiting.
+    const timeout = AbortSignal.timeout(this.c.compactionCatchUpTimeoutMs);
+    const signal = AbortSignal.any([...(abort ? [abort] : []), this.controller.signal]);
+    const cancel = () => this.kernel.abort();
     signal.addEventListener("abort", cancel, { once: true });
     try {
       this.sync(ctx);
       if (this.otherOwner) return decline("other compactor detected");
       const leaf = this.leaf;
       if (!leaf || !validBoundary(entries, kept)) return decline("unsafe boundary");
-      for (let i = 0; i < this.c.compactionCatchUpMaxChunks && this.db.pending(1).length; i++) {
+      for (let i = 0; i < this.c.compactionCatchUpMaxChunks && this.queue.lag; i++) {
         signal.throwIfAborted();
-        if (expired()) throw Error("deadline");
-        if (!(await this.extract(ctx, signal, true, false))) break;
+        if (timeout.aborted || remaining() <= 0) return decline("checkpoint deadline");
+        if (
+          !this.extraction &&
+          remaining() < this.kernel.expectedServiceMs &&
+          !mechanical(this.db.pending(1)[0])
+        )
+          return decline("insufficient catch-up time");
+        const job = this.extract(ctx, this.controller.signal, true, false);
+        if (!job || !(await abortable(job, timeout))) break;
       }
       if (this.db.pending(1).length || leaf !== ctx.sessionManager.getLeafId() || this.closed || this.paused)
         return decline("incomplete coverage");
@@ -533,10 +615,11 @@ export class Runtime {
       this.kernel.reset();
       const p = this.kernel.project(budget);
       signal.throwIfAborted();
-      if (expired()) throw Error("deadline");
+      if (timeout.aborted || remaining() <= 0) return decline("checkpoint deadline");
       if (p.blocked) return decline(p.blockedBy === "headroom" ? noRoom : anchorsBlocked);
       const key = owner(leaf, kept, p.summary);
       this.db.saveCheckpoint({ key, leaf, summary: p.summary, kept });
+      this.lastCheckpoint = "awaiting confirmation";
       if (early) this.draft = key;
       else this.candidate = key;
       return {
@@ -548,11 +631,11 @@ export class Runtime {
         },
       };
     } catch {
-      return decline("checkpoint unavailable");
+      return decline(timeout.aborted ? "checkpoint deadline" : "checkpoint unavailable");
     } finally {
       this.busy = false;
-      this.catchUpTimedOut = false;
       signal.removeEventListener("abort", cancel);
+      if (!signal.aborted) this.resume(ctx);
       this.totals.compactionMs += performance.now() - start;
     }
   }
@@ -560,8 +643,12 @@ export class Runtime {
     this.sync(ctx);
     const key = this.candidate;
     this.candidate = undefined;
-    if (!key) return;
+    if (!key) {
+      this.resume(ctx);
+      return;
+    }
     if (failed || this.db.checkpoint()?.key !== key) {
+      this.lastCheckpoint = failed ? "failed" : "other compactor";
       this.db.cancel(key);
       this.warn(ctx, failed ? "compaction failed" : "other compactor detected; paused");
       if (!failed) {
@@ -570,6 +657,7 @@ export class Runtime {
         this.kernel.abort();
       }
     } else {
+      this.lastCheckpoint = "confirmed";
       this.totals.compactions++;
       this.post = true;
     }
@@ -686,6 +774,7 @@ export class Runtime {
       undefined,
       !!owned,
       bridge,
+      () => nativeDigests(messages.slice(-64).filter((m) => m !== owned)),
     );
     if (p.blocked) {
       this.contextWarning(ctx, p.blockedBy === "headroom" ? noRoom : anchorsBlocked);
@@ -697,6 +786,12 @@ export class Runtime {
     // an interpretation changed. The stored checkpoint remains self-contained;
     // requests use a protected header plus one replaceable late block.
     const allowed = !bridge && !this.disableRecall && !this.workerFailures;
+    if (allowed && p.recovery) {
+      this.totals.readRoutes += p.recovery.reads;
+      this.totals.updates += p.recovery.updates;
+      this.totals.continuations += p.recovery.continuations;
+      this.totals.suppressed += p.recovery.suppressed;
+    }
     if (allowed && p.recall) {
       this.totals.recallRequests++;
       const project = p.ids.filter(
@@ -794,6 +889,15 @@ export class Runtime {
                   : this.kernel.triggered()
                     ? "ready"
                     : "below trigger",
+      queue: {
+        ...this.queue.report(!!this.extraction && !this.workerFailures),
+        attemptMs:
+          this.kernel.metrics.attemptAt === null
+            ? null
+            : Math.max(0, Date.now() - this.kernel.metrics.attemptAt),
+        wakeAt: this.wakeAt,
+      },
+      lastCheckpoint: this.lastCheckpoint,
       workerHealth: {
         state,
         consecutiveFailures: this.workerFailures,
@@ -1006,6 +1110,7 @@ export class Runtime {
       clearInterval(tick);
       unlisten?.();
       this.importing = undefined;
+      this.resume(ctx);
       if (ctx.mode === "tui") ctx.ui.setWidget?.("pmk-import", undefined);
       ctx.ui.setStatus("pmk", undefined);
     }

@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import { type ArtifactReceipt, cues, evidenceId, identity } from "./artifacts.js";
 import { contextEvidence, review } from "./association.js";
 import type { Config } from "./config.js";
 import type { Job, MemoryStore, Piece, RecordVersion } from "./contract.js";
 import type { DocumentExtraction } from "./documents.js";
+import { pointers, ReadRoutes } from "./experience.js";
 import { descriptor, type Projection, project, ref, terms } from "./projection.js";
 import { cost, hash, idSchema, short } from "./source.js";
 import {
@@ -42,6 +44,10 @@ export interface Item {
   digest?: string;
   omission?: Piece["omission"];
   status?: string;
+  previousPart?: string;
+  nextPart?: string;
+  readAction?: string;
+  relatedDisposition?: { record: string; revision: string; status: string; source: string };
   topics?: string[];
   evidence?: string[];
   revision?: string;
@@ -82,6 +88,9 @@ export class Kernel {
     failed: 0,
     workerMs: 0,
     inputMax: 0,
+    inputBudget: 0,
+    expanded: 0,
+    attemptAt: null as number | null,
     outputMax: 0,
     refreshes: 0,
     hits: 0,
@@ -99,12 +108,21 @@ export class Kernel {
   private focus = "";
   private focusGeneration = -1;
   private recent = new Set<string>();
+  readonly reads = new ReadRoutes();
+  observeRead(entry: SessionEntry) {
+    this.reads.observe(entry, this.db, this.cfg);
+  }
   private matches: string[] = [];
   private artifactFocus(text: string) {
     const keys = cues(text);
     return [...new Set([...this.db.artifactKeys(keys), ...(this.library?.artifactKeys(keys) ?? [])])];
   }
   private inflight?: Promise<boolean>;
+  private serviceMs = 0;
+  private smallBatches = 0;
+  get expectedServiceMs() {
+    return this.serviceMs;
+  }
   private recovery?: { generation: number; through: number; limit: number };
   private stop = new AbortController();
   private library?: MemoryStore;
@@ -129,6 +147,7 @@ export class Kernel {
     this.metrics.cacheBytes = 0;
   }
   abort() {
+    this.serviceMs = this.smallBatches = 0;
     this.focus = "";
     this.recent.clear();
     this.matches = [];
@@ -140,14 +159,14 @@ export class Kernel {
     this.abort();
     await this.inflight?.catch(() => {});
   }
-  run(signal?: AbortSignal, force = true, repair = true): Promise<boolean> {
+  run(signal?: AbortSignal, force = true, repair = true, live = false): Promise<boolean> {
     if (this.inflight) return this.inflight;
     const sig = AbortSignal.any([
       this.stop.signal,
       AbortSignal.timeout(this.cfg.workerTimeoutMs * (this.documents ? 4 : 1)),
       ...(signal ? [signal] : []),
     ]);
-    this.inflight = this.extract(sig, force, repair).finally(() => {
+    this.inflight = this.extract(sig, force, repair, live).finally(() => {
       this.inflight = undefined;
     });
     return this.inflight;
@@ -163,7 +182,12 @@ export class Kernel {
   async drain() {
     while (await this.run()) {}
   }
-  private async extract(signal: AbortSignal, force: boolean, repair: boolean): Promise<boolean> {
+  private async extract(
+    signal: AbortSignal,
+    force: boolean,
+    repair: boolean,
+    live = false,
+  ): Promise<boolean> {
     const db = this.db,
       c = this.cfg,
       m = this.metrics;
@@ -203,8 +227,34 @@ export class Kernel {
       return true;
     }
     if (!parts.length || (!force && !this.triggered(parts))) return false;
-    const start = performance.now(),
-      { input, output } = limits(this.worker, c);
+    const start = performance.now();
+    // Only grow a live, healthy worker's budget when arrivals have filled
+    // another prompt during service. Measure JSON expansion, not piece count.
+    // Keep imports, retries, recovery and dense outputs at the base limit.
+    let budget = c.workerInputMaxTokens;
+    if (
+      live &&
+      !this.importing &&
+      !recovery &&
+      repair &&
+      !this.smallBatches &&
+      this.serviceMs >= 1000 &&
+      budget < c.workerBurstMaxBytes
+    ) {
+      let serialized = 0;
+      for (const p of parts) {
+        serialized += cost(JSON.stringify([p.id, p.part, p.role, p.text])) + 1;
+        if (serialized >= budget * 1.25) break;
+      }
+      if (serialized >= budget * 0.75)
+        budget = Math.min(
+          c.workerBurstMaxBytes,
+          serialized >= budget * 1.25 ? 2 * budget : Math.floor(1.5 * budget),
+        );
+    }
+    const { input, output } = limits(this.worker, { ...c, workerInputMaxTokens: budget });
+    m.inputBudget = input;
+    if (input > c.workerInputMaxTokens) m.expanded++;
     const query = terms(parts[0].text).slice(0, 4).join(" ");
     const related = [
       ...(query ? db.records({ query, frontier: true, limit: 2 }) : []),
@@ -234,19 +284,7 @@ export class Kernel {
           return { query, pieces: contextEvidence(library, events, query, hints) };
         },
       },
-      this.importing
-        ? undefined
-        : (events) => {
-            const cues = events
-              .slice(1, 4)
-              .flatMap((p) => terms(p.text).slice(0, 3))
-              .join(" ");
-            return cues
-              ? db
-                  .records({ query: cues, frontier: true, limit: 2 })
-                  .filter((r) => !related.some((x) => x.id === r.id) && !db.pinned(r.id))
-              : [];
-          },
+      this.importing ? undefined : db,
     );
     let j: Job;
     try {
@@ -268,10 +306,19 @@ export class Kernel {
         m.calls++;
         m.inputMax = Math.max(m.inputMax, cost(prompt));
         try {
+          m.attemptAt = Date.now();
           const raw = await abortable(this.worker.complete(prompt, output, signal), signal);
+          const elapsed = Math.max(0, Date.now() - m.attemptAt);
           m.outputMax = Math.max(m.outputMax, cost(raw));
           if (cost(raw) > output) throw new WorkerFailure("output");
           records = validate(raw, b, j);
+          if (live) {
+            this.serviceMs = this.serviceMs ? Math.round((this.serviceMs + elapsed) / 2) : elapsed;
+            this.smallBatches =
+              hint || cost(raw) >= output * 0.7 || elapsed >= c.workerTimeoutMs / 2
+                ? 4
+                : Math.max(0, this.smallBatches - 1);
+          }
           break;
         } catch (error) {
           if (!(error instanceof WorkerFailure) || !error.repair) throw error;
@@ -279,6 +326,8 @@ export class Kernel {
           if (hint || !repair) throw error;
           hint = `Invalid JSON or operation: ${error.repair}\n`;
           m.retries++;
+        } finally {
+          m.attemptAt = null;
         }
       }
       signal.throwIfAborted();
@@ -296,6 +345,7 @@ export class Kernel {
         : error instanceof WorkerFailure
           ? error
           : new WorkerFailure(stage);
+      if (live && failure.code !== "aborted") this.smallBatches = 4;
       db.fail(j, failure.code);
       // Only a rejected proposal can trigger subdivision. Never skip the head,
       // renew the deadline, cross a branch, or fan out on an outage/probe.
@@ -350,20 +400,31 @@ export class Kernel {
     this.matches = matches;
     this.recent = new Set(items.slice(0, 2).map((p) => p.id));
   }
-  project(budget = this.cfg.managedMaxTokens, focus?: string, hasSummary = true, protectedOnly = false) {
+  project(
+    budget = this.cfg.managedMaxTokens,
+    focus?: string,
+    hasSummary = true,
+    protectedOnly = false,
+    native?: () => ReadonlySet<string>,
+  ) {
     const start = performance.now(),
       m = this.metrics,
       c = this.cfg;
     // The lease key alone cannot fence stale query terms after an edit.
     if (focus === undefined && (!this.focus || this.focusGeneration !== this.db.generation)) this.advance();
     const q = short(focus ?? this.focus, 1024);
+    // Open interpretations can need a recheck on new evidence or when an
+    // archive-only job clears the pending tail without changing policy.
+    // Lease repeated observations by content, not leaf or queue position.
     const key = [
+      !protectedOnly && this.db.observationKey(),
       this.db.generation,
       this.db.policy,
       budget,
       hasSummary,
       protectedOnly,
       focus === undefined,
+      !!native,
       hash(q),
     ].join(":");
     if (this.cache?.key === key && this.cache.expires > this.turn && this.cache.value.used <= budget) {
@@ -383,6 +444,8 @@ export class Kernel {
       matches,
       protectedOnly,
       focus === undefined,
+      protectedOnly ? undefined : native?.(),
+      this.reads,
     );
     this.reset();
     m.refreshes++;
@@ -409,7 +472,7 @@ export class Kernel {
       throw Error("pin exceeds budget");
     }
   }
-  inspect(request: z.input<typeof lookup>) {
+  inspect(request: z.input<typeof lookup>, requester?: string) {
     const {
       query,
       limit,
@@ -424,6 +487,7 @@ export class Kernel {
       scope,
     } = lookup.parse(request);
     const opts = { query, limit: limit + 1, offset, historical };
+    const omitId = scope === "session" ? requester : undefined;
     const db = scope === "project" ? this.library : this.db;
     if (!db) throw Error("No project generation activated");
     // Session-only, no hidden last-read state. Never use the validator to
@@ -464,6 +528,7 @@ export class Kernel {
       status: `historical ${p.role}`,
       ...(p.omission ? { omission: p.omission } : {}),
       ...attribution(p.id),
+      ...(!afterEntryId && scope === "session" ? pointers(db, p) : {}),
     });
     const fact = (r: RecordVersion): Item => ({
       id: r.id,
@@ -522,8 +587,8 @@ export class Kernel {
         })
         .slice(offset);
     } else if (evidenceIds) rows = db.search({ ...opts, query: "", ids: evidenceIds, afterEntryId }).map(raw);
-    else if (afterEntryId) rows = db.search({ ...opts, afterEntryId }).map(raw);
-    else if (query === "@recent") rows = db.recent(limit + 1, offset).map(raw);
+    else if (afterEntryId) rows = db.search({ ...opts, afterEntryId, omitId }).map(raw);
+    else if (query === "@recent") rows = db.recent(limit + 1, offset, omitId).map(raw);
     else if (query === "@checkpoints")
       rows = db.boundaries(limit + 1, offset).map((id) => ({ id, text: "compaction boundary" }));
     else if (recordIds)
@@ -546,8 +611,12 @@ export class Kernel {
       mixed = true;
       const a = offset % STREAM,
         b = Math.floor(offset / STREAM);
+      const route = scope === "session" && !historical ? this.reads.find(db, query) : undefined;
       const facts = db.records({ ...opts, offset: b }).map(fact),
-        hits = db.search({ ...opts, offset: a }).map(raw);
+        hits = db
+          .search({ ...opts, offset: Math.max(0, a - Number(!!route)), omitId, omitFirst: route?.piece.id })
+          .map(raw);
+      if (route && !a) hits.unshift({ ...raw(route.piece), readAction: route.action });
       // Historical mode gives priority to exact source receipts over interpretations.
       const stride = historical ? 4 : 1;
       for (let i = 0; i <= limit; i++) {

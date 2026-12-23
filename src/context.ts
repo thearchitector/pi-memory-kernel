@@ -5,7 +5,7 @@ import {
   estimateTokens,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { cost } from "./text.js";
+import { cost, hash } from "./text.js";
 
 type Messages = ContextWithSystemEvent["messages"];
 
@@ -32,6 +32,36 @@ function estimate(messages: Messages) {
     total += 8 + Math.ceil(estimateTokens(message) * 1.2) + extra;
   }
   return total;
+}
+
+// Exact whole text only. Do not guess which parts of a summary or tool
+// argument are visible, inspect hidden reasoning or retain native content.
+export function nativeDigests(messages: Messages) {
+  const digests = new Set<string>();
+  let remaining = 65536;
+  for (const m of messages.slice(-64).reverse()) {
+    if (m.role === "compactionSummary" && m.summary.length <= remaining && cost(m.summary) <= remaining) {
+      // Do not match isolated fragments of an unrelated multi-part entry.
+      digests.add(hash(m.summary));
+      remaining -= cost(m.summary);
+      continue;
+    }
+    if (m.role !== "toolResult" && m.role !== "custom" && m.role !== "assistant") continue;
+    const content = m.content;
+    const text =
+      typeof content === "string"
+        ? content
+        : content.length === 1 && content[0].type === "text"
+          ? content[0].text
+          : undefined;
+    if (!text || text.length > 3072) continue;
+    const bytes = cost(text);
+    if (bytes > 3072 || bytes > remaining) continue;
+    remaining -= bytes;
+    // A repeated assistant claim is not a substitute for a tool receipt.
+    digests.add(`${m.role}:${hash(text)}`);
+  }
+  return digests;
 }
 
 export function contextEstimate(ctx: ExtensionContext, messages: Messages) {

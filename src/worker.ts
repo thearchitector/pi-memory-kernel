@@ -2,6 +2,7 @@ import { z } from "zod";
 import { excerpt, review, support } from "./association.js";
 import type { Config } from "./config.js";
 import type { Job, MemoryStore, Piece, RecordVersion } from "./contract.js";
+import { terms } from "./projection.js";
 import { cost, hash, idSchema, short } from "./source.js";
 
 export interface Worker {
@@ -19,8 +20,7 @@ export const abortable = <T>(promise: Promise<T>, signal: AbortSignal) =>
     promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
   });
 // Only fixed codes may cross into diagnostics or be echoed in a repair prompt.
-const guidance = {
-  json: "Return only the JSON object, without fences.",
+const documentGuidance = {
   slots: "Return exactly one row per input slot, including [slot,[]] for empty selections.",
   slotOrder: "Copy each integer slot once in input order, beginning at 0. Never renumber passages.",
   documentShape: 'Return only {"results":[[slot,[[number,"kind"]]],...]}. No other fields.',
@@ -29,6 +29,9 @@ const guidance = {
   selectionKind: "Use only result, decision, lesson, belief, hypothesis, task, obligation or entity as kind.",
   passage: "Use distinct passage numbers printed in that slot, not positions or numbers from other slots.",
   duplicatePassage: "Select a passage only once, using one kind even if several apply.",
+} as const;
+const guidance = {
+  json: "Return only the JSON object, without fences.",
   project: "Use projectCite only for 1-4 project indices supporting a new or revised statement.",
   schema: "Use only specified fields and types; omit absent optional fields.",
   topics: "Use 1-4 short ASCII topic identifiers without spaces or slashes.",
@@ -45,7 +48,11 @@ const guidance = {
   dependencyLimit: "At most 16 total dependencies per record. Omit additional links.",
   output: "Return fewer, shorter operations within the output limit.",
 } as const;
-type ValidationCode = keyof typeof guidance;
+const repairBytes = Math.max(
+  ...Object.values(guidance).map((s) => cost(`Invalid JSON or operation: ${s}\n`)),
+);
+const allGuidance = { ...guidance, ...documentGuidance };
+type ValidationCode = keyof typeof allGuidance;
 export type FailureCode =
   | ValidationCode
   | "provider"
@@ -57,11 +64,11 @@ export type FailureCode =
   | "job";
 export class WorkerFailure extends Error {
   constructor(readonly code: FailureCode) {
-    super(Object.hasOwn(guidance, code) ? `worker output rejected (${code})` : `worker ${code}`);
+    super(Object.hasOwn(allGuidance, code) ? `worker output rejected (${code})` : `worker ${code}`);
   }
   get repair() {
     if (this.code === "truncated") return guidance.output;
-    return Object.hasOwn(guidance, this.code) ? guidance[this.code as ValidationCode] : undefined;
+    return Object.hasOwn(allGuidance, this.code) ? allGuidance[this.code as ValidationCode] : undefined;
   }
 }
 export const protocol = "pmk/1";
@@ -110,6 +117,67 @@ export interface Batch {
   candidates: RecordVersion[];
   project?: { library: MemoryStore; pieces: Piece[] };
 }
+// FTS accepts twelve tokens per query. Interleave distinct events, rather
+// than letting a long first observation or a repeated banner own the probe.
+function reconciliation(db: MemoryStore, parts: Piece[]) {
+  const rows = parts
+    .map((p) => ({
+      cues: terms(p.text)
+        .flatMap((t) => t.match(/[\p{L}\p{N}]+/gu) ?? [])
+        .filter((t) => t.length >= 3)
+        .slice(0, 6),
+      receipt: ["user", "toolResult", "bashExecution"].includes(p.role),
+    }))
+    .filter((x) => x.cues.length)
+    .sort((a, b) => Number(b.receipt) - Number(a.receipt));
+  const probes = new Set<string>();
+  for (let i = 0; i < 6; i++) {
+    // Spread a saturated round across the prefix, including the last row.
+    const words = [...new Set(rows.map((r) => r.cues[i]).filter((t) => t && !probes.has(t)))];
+    const n = Math.min(words.length, 48 - probes.size);
+    for (let j = 0; j < n; j++) probes.add(words[Math.round((j * (words.length - 1)) / Math.max(1, n - 1))]);
+    if (probes.size === 48) break;
+  }
+  const pool = new Map<string, RecordVersion>();
+  const cues = [...probes];
+  for (let i = 0; i < cues.length; i += 12) {
+    const query = cues.slice(i, i + 12).join(" ");
+    for (const r of db.records({ query, frontier: true, limit: 8 })) pool.set(r.id, r);
+  }
+  // Reward multiple cues in the same observation, not scattered matches
+  // across unrelated events. Take the best match per event before repeats.
+  const scored = [...pool.values()]
+    .map((r) => {
+      const words = new Set(
+        [r.statement, r.conditions, ...r.topics]
+          .join(" ")
+          .toLowerCase()
+          .match(/[\p{L}\p{N}]+/gu),
+      );
+      let score = 0,
+        event = -1;
+      for (const [i, row] of rows.entries()) {
+        const hits = row.cues.filter((t) => words.has(t)).length;
+        const value = hits * (row.receipt ? 2 : 1);
+        if (value > score) {
+          score = value;
+          event = i;
+        }
+      }
+      return { r, score, event };
+    })
+    .filter((x) => x.score)
+    .sort((a, b) => b.score - a.score);
+  const seen = new Set<number>();
+  const first: RecordVersion[] = [],
+    rest: RecordVersion[] = [];
+  for (const { r, event } of scored) {
+    if (db.pinned(r.id)) continue;
+    (seen.has(event) ? rest : first).push(r);
+    seen.add(event);
+  }
+  return first.concat(rest).slice(0, 8);
+}
 export function pack(
   input: number,
   outputMaxBytes: number,
@@ -117,7 +185,7 @@ export function pack(
   related: RecordVersion[],
   anchors: Piece[],
   context?: { library: MemoryStore; select: (events: Piece[]) => { pieces: Piece[]; query: string[] } },
-  additional?: (events: Piece[]) => RecordVersion[],
+  session?: MemoryStore,
 ): Batch {
   const parts: Piece[] = [],
     candidates: RecordVersion[] = [];
@@ -148,7 +216,7 @@ export function pack(
     return true;
   };
   if (!add()) {
-    if (context) return pack(input, outputMaxBytes, source, related, anchors, undefined, additional);
+    if (context) return pack(input, outputMaxBytes, source, related, anchors, undefined, session);
     throw new WorkerFailure("input");
   }
   for (const a of anchors) {
@@ -188,14 +256,35 @@ export function pack(
       pieces.push(p);
     }
   }
-  // Never shorten the prefix, replace an admitted candidate or spend
-  // the project reserve to include an optional later match.
-  if (additional && parts.length > 1 && candidates.length < 16 && remaining > 0)
-    for (const r of additional(parts)) {
-      if (candidates.length === 16) break;
-      candidate(r);
+  // The ordinary prefix and project excerpts are fixed. Spend only the
+  // candidate budget and slack, displacing tail candidates if necessary.
+  if (session && parts.length > 1) {
+    const priority = reconciliation(session, parts);
+    if (priority.length) {
+      const original = candidates.splice(0);
+      data.candidates.length = 0;
+      remaining = input - cost(render()) - repairBytes;
+      const chosen = new Set<string>();
+      for (const r of [...priority, ...original]) {
+        if (chosen.size >= 16) break;
+        if (!chosen.has(r.id) && candidate(r)) chosen.add(r.id);
+      }
+      // Keep the familiar ordering for retained candidates.
+      const order = new Map(original.map((r, i) => [r.id, i]));
+      const rows = new Map(candidates.map((r, i) => [r.id, data.candidates[i]]));
+      candidates.sort((a, b) => (order.get(a.id) ?? 16) - (order.get(b.id) ?? 16));
+      data.candidates = candidates.map((r) => rows.get(r.id));
     }
-  return { parts, candidates, prompt: render(), project: context && { library: context.library, pieces } };
+  }
+  const caution =
+    "Shared words, proximity, negation or unrelated receipts do not settle work. Check scope; leave ambiguous candidates open.\n";
+  const prefix = session && candidates.length && remaining >= cost(caution) ? caution : "";
+  return {
+    parts,
+    candidates,
+    prompt: prefix + render(),
+    project: context && { library: context.library, pieces },
+  };
 }
 const unique = <T>(xs: T[]) => Array.from(new Set(xs));
 // Fold exact repeats at the boundaries PMK writes. A substring alone is not

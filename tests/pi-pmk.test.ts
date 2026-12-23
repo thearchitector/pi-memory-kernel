@@ -131,6 +131,46 @@ for (const [input, omission] of [
   });
 }
 
+test("a checkpoint deadline permits native fallback and shared extraction survives until navigation", async (t) => {
+  const hold = Promise.withResolvers<void>();
+  let calls = 0;
+  const fx = await fixture(t, [pmk], {
+    keep: 2,
+    beforeExtraction: async () => {
+      if (++calls === 2) await hold.promise;
+    },
+  });
+  const { session } = fx.runtime;
+  await fx.prompt("first goal", "earlier");
+  const shared = session.sessionManager.getLeafId()!;
+  await fx.prompt("second goal", "task: abandoned target");
+  assert.equal(calls, 2);
+  const original = AbortSignal.timeout;
+  const mock = t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    if (ms !== 15000) return original(ms);
+    const deadline = new AbortController();
+    setImmediate(() => deadline.abort(new DOMException("deadline", "TimeoutError")));
+    return deadline.signal;
+  });
+  try {
+    fx.queue("native summary", "native prefix");
+    await session.compact();
+    const saved = session.sessionManager.getBranch().findLast((e) => e.type === "compaction");
+    assert(saved);
+    assert.match(saved.summary, /native summary/);
+    assert(!saved.fromHook);
+    assert.equal(calls, 2);
+  } finally {
+    mock.mock.restore();
+    hold.resolve();
+  }
+  await flush();
+  await session.navigateTree(shared);
+  await fx.prompt("new goal", "done");
+  assert.equal(calls, 3);
+  assert.doesNotMatch(JSON.stringify(fx.requests.at(-1)), /abandoned target|native summary/);
+});
+
 test("the first user message after rebuilding an edited checkpoint reaches Pi without manual compaction", async (t) => {
   const { runtime, agentDir, bind, prompt, requests } = await fixture(t, [
     pmk,

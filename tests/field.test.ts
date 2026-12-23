@@ -178,9 +178,9 @@ test("Code Mode sees a scoped historical route and a guarded view, neither is ne
   await prompt(
     "inspect",
     tool("codemode", {
-      code: `const a=JSON.parse(await tools.pmk_recall({artifact:"old"}));
- const b=JSON.parse(await tools.pmk_recall({query:"@open"}));
- return [a.historicalAssociation,JSON.parse(await tools.pmk_recall({query:"@open",view:b.view})).state];`,
+      code: `const a=await tools.pmk_recall({artifact:"old"});
+ const b=await tools.pmk_recall({query:"@open"});
+ return [a.historicalAssociation,(await tools.pmk_recall({query:"@open",view:b.view})).state];`,
     }),
     "ok",
   );

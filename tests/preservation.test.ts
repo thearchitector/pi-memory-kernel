@@ -128,7 +128,15 @@ test("mixed child order and quota respect explicit exclusions", () => {
   // No prefix, suffix or arbitrary subset when the span budget runs out.
   const head = `sk-${"x".repeat(16384)}`;
   assert.equal(mixed([head, "Hush12345678"], `${head}\nHush12345678`), "");
+  const exact = "é".repeat(8192);
+  assert.equal(mixed([exact], exact), exact);
+  assert.equal(mixed([`${exact}x`], `${exact}x`), "");
+  assert.equal(mixed(["new fact"], "new fact", "x".repeat(65536)), "new fact");
+  assert.equal(mixed(["new fact"], "new fact", "x".repeat(65537)), "");
   const many = Array.from({ length: 17 }, (_, i) => `reading ${String(i).padStart(2, "0")}`);
+  assert.equal(mixed(many.slice(0, 16), many.slice(0, 16).join("\n")), many.slice(0, 16).join("\n"));
+  // A skipped seventeenth child could have emitted the same value.
+  assert.equal(mixed([...many.slice(0, 16), many[0]], many[0]), "");
   assert.equal(mixed(many, many.join("\n")), "");
   assert.equal(mixed(["Hush12345678"], "sk-\nHush12345678"), "Hush12345678");
   assert.equal(mixed(["me"], "omit \nme"), "[excluded]");

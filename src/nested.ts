@@ -7,6 +7,7 @@ import { cost, hash } from "./text.js";
 // Pi does not persist the child tool result. Carry validated child receipts to
 // the enclosing result, not to SQLite. Only subsequent branch ingestion commits.
 type Group = {
+  parent: string;
   memory: boolean;
   links: Map<string, ArtifactReceipt>;
   reserved: number;
@@ -76,6 +77,7 @@ export class NestedResults {
       return { block: true, reason: "Call PMK directly or one level inside a tool." };
     this.nested.add(e.toolCallId);
     const group = this.parents.get(parent) ?? {
+      parent,
       memory: false,
       links: new Map(),
       reserved: 0,
@@ -89,6 +91,9 @@ export class NestedResults {
       group.memory = true;
       this.children.set(e.toolCallId, group);
     }
+  }
+  parent(id: string) {
+    return this.children.get(id)?.parent;
   }
   reserve(id: string, links: ArtifactReceipt[]) {
     const group = this.children.get(id);

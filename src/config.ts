@@ -25,6 +25,8 @@ const settings = z
     recallMaxTokens: int(8000, 128000, 0),
     observeAfterTokens: int(8000),
     workerInputMaxTokens: int(16000, 128000, 4096),
+    // Live sessions only. Imports and standalone extraction use the base budget.
+    workerBurstMaxBytes: int(32000, 32000, 4096),
     workerOutputMaxTokens: int(4000, 32000, 256),
     workerConcurrency: z.literal(1).default(1),
     workerTimeoutMs: int(60000, 180000),
